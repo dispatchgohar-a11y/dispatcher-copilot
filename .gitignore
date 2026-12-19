@@ -1,0 +1,18 @@
+# Secrets — kabhi GitHub par nahi
+.env
+.env.*
+!.env.example
+
+# Local data / call history — kabhi GitHub par nahi
+data/
+*.log
+
+# Build output
+node_modules/
+dist/
+dev-dist/
+*.tsbuildinfo
+
+# Temp
+.tmp-*
+*.tmp

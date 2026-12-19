@@ -1,0 +1,39 @@
+GOHAR DISPATCH COPILOT — PEHLI DAFA SETUP (sirf ek dafa)
+==========================================================
+
+Tumhare laptop par copilot pehle se f:\dispatcher-copilot me hai.
+Us ko GitHub se jodne ke liye sirf ye ek dafa karna hai.
+Tumhari .env (keys) aur data folder (call history) ko kuch nahi hoga.
+
+STEP 1 — Git install karo (agar pehle se hai to skip)
+  https://git-scm.com/download/win
+  Download karke Next, Next, Install. Bas.
+
+STEP 2 — Command Prompt kholo
+  Windows key dabao, "cmd" likho, Enter.
+
+STEP 3 — Ye 4 line ek ek karke paste karo, har line ke baad Enter:
+  cd /d F:\dispatcher-copilot
+  git init
+  git remote add origin https://github.com/dispatchgohar-a11y/dispatcher-copilot.git
+  git fetch origin
+
+STEP 4 — Phir ye 2 line:
+  git reset --mixed origin/main
+  git checkout -- .
+
+  (Agar "main" ki jagah error aaye to Judge ko message bhej do.)
+
+STEP 5 — Ab folder me UPDATE.bat par double-click karo.
+  Ye khud naya code layega, build karega, copilot start karega,
+  aur browser me http://localhost:3001 khol dega.
+
+US KE BAAD HAR DAFA:
+  Jab Judge bole "fix ho gaya", sirf UPDATE.bat double-click karo.
+  ZIP lagane ki zaroorat khatam.
+
+IMPORTANT:
+  - .env file GitHub par kabhi nahi jati, tumhare laptop par hi rehti hai.
+  - data folder (call history) bhi GitHub par nahi jata.
+  - Keys kabhi chat me mat bhejo.
+  - Browser me naya version na dikhe to Ctrl+Shift+R dabao.

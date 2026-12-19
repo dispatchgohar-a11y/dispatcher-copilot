@@ -1,0 +1,124 @@
+{
+  "version": "2026-12-04-allin-v2",
+  "week_label": "DAT Spot Week of Dec 4, 2026",
+  "basis": "all_in",
+  "updated_at": "2026-12-14",
+  "stale_after_days": 10,
+  "currency": "USD",
+  "atri_cost_model": {
+    "atri_ex_fuel_cpm": 1.854,
+    "diesel_price_per_gal": 5.29,
+    "fleet_mpg": 6.2,
+    "repriced_operating_cpm": 2.57,
+    "default_deadhead_pct": 0.1
+  },
+  "short_haul": {
+    "max_miles": 300,
+    "day_floor_usd": 950,
+    "day_target_usd": 1125,
+    "market_cap_pct": 1.2
+  },
+  "negotiation_rules": {
+    "max_counters": 3,
+    "round_to_nearest": 5,
+    "avoid_trailing_00": true,
+    "win_win_cap_above_market_top_pct": 0.2,
+    "max_above_posted_pct": 0.3,
+    "counter1_min_bump_pct": 0.03,
+    "counter1_default_bump_pct": 0.05,
+    "counter1_max_bump_pct": 0.08,
+    "concession_max_pcts": [0.4, 0.25, 0.15],
+    "require_chip_for_concession": true,
+    "posted_old_hours_threshold": 12,
+    "deadhead_cost_per_mile": 2.57,
+    "dead_area_penalty_pct": 0.15,
+    "dead_area_extra_exit_miles_default": 220
+  },
+  "accessorial_terms": {
+    "detention_rate_per_hour_min": 50,
+    "detention_rate_per_hour_max": 75,
+    "detention_free_hours": 2,
+    "tonu_min": 150,
+    "tonu_max": 250,
+    "layover_per_day_min": 250,
+    "layover_per_day_max": 350,
+    "lumper_policy": "100% broker/customer reimbursed with receipt"
+  },
+  "equipment": {
+    "dry_van": {
+      "label": "Dry Van",
+      "basis": "all_in",
+      "linehaul_avg": 2.49,
+      "all_in_avg": 3.23,
+      "market_low": 2.85,
+      "market_high": 3.30,
+      "verdict_bands": {
+        "good_min": 3.23,
+        "fair_min": 2.85,
+        "low_below": 2.85
+      },
+      "default_walk_away_floor_rpm": 2.57,
+      "target_counter_1_rpm": 3.35
+    },
+    "reefer": {
+      "label": "Reefer",
+      "basis": "all_in",
+      "linehaul_avg": 2.88,
+      "all_in_avg": 3.69,
+      "market_low": 3.25,
+      "market_high": 3.75,
+      "verdict_bands": {
+        "good_min": 3.69,
+        "fair_min": 3.25,
+        "low_below": 3.25
+      },
+      "default_walk_away_floor_rpm": 2.75,
+      "target_counter_1_rpm": 3.80
+    },
+    "flatbed": {
+      "label": "Flatbed",
+      "basis": "all_in",
+      "linehaul_avg": 2.71,
+      "all_in_avg": 3.60,
+      "market_low": 3.15,
+      "market_high": 3.65,
+      "verdict_bands": {
+        "good_min": 3.60,
+        "fair_min": 3.15,
+        "low_below": 3.15
+      },
+      "default_walk_away_floor_rpm": 2.70,
+      "target_counter_1_rpm": 3.70
+    }
+  },
+  "lane_floor_overrides": [
+    {
+      "id": "outbound_south_fl_offseason",
+      "origin_region": "SOUTH_FL",
+      "equipment": "dry_van",
+      "walk_away_floor_rpm": 1.95,
+      "note": "Escape test: outbound FL backhaul evaluated on contribution margin vs deadhead/wait"
+    },
+    {
+      "id": "into_dead_zone_dry_van",
+      "dest_tier": "DEAD",
+      "equipment": "dry_van",
+      "walk_away_floor_rpm": 2.95,
+      "note": "Higher all-in floor into RED dead markets with empty exit miles"
+    },
+    {
+      "id": "into_dead_zone_reefer",
+      "dest_tier": "DEAD",
+      "equipment": "reefer",
+      "walk_away_floor_rpm": 3.35,
+      "note": "Reefer needs higher all-in floor into RED dead markets"
+    },
+    {
+      "id": "into_dead_zone_flatbed",
+      "dest_tier": "DEAD",
+      "equipment": "flatbed",
+      "walk_away_floor_rpm": 3.25,
+      "note": "Flatbed higher all-in floor into RED dead markets"
+    }
+  ]
+}

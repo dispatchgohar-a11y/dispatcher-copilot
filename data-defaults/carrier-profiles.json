@@ -1,0 +1,63 @@
+{
+  "active_profile_id": "truck-1",
+  "dispatcher": {
+    "name": "Ali Gohar",
+    "company": "Gohar Dispatch",
+    "website": "",
+    "based_in": "Pakistan",
+    "phone_service": "TINE (US number)",
+    "working_hours": "US business hours",
+    "honesty_line": "I'm based in Pakistan and work US hours on a US number.",
+    "relationship_rule": "Keep both carriers and brokers happy. Polite, helpful, win-win on every call.",
+    "english_note_internal_only": "Keep every spoken line short, simple, and easy to read aloud. Never tell a broker or carrier that English is weak.",
+    "fee_rule": {
+      "flat_weekly_usd": 250,
+      "billing_schedule": "Every Monday in advance",
+      "active_week_rule": "Covers full-week dispatch service; we work all week and try our best to keep your truck loaded (no fixed load promise). 1-2 gap days do not cancel the week.",
+      "zero_loads_rule": "No fee ($0) applies only if zero loads were booked by Ali Gohar in that week."
+    }
+  },
+  "profiles": [
+    {
+      "id": "truck-1",
+      "label": "Truck 1 (Primary Dry Van)",
+      "carrier_name": "",
+      "mc_number": "",
+      "dot_number": "",
+      "driver_name": "",
+      "driver_phone": "",
+      "truck_number": "",
+      "trailer_number": "",
+      "equipment": "dry_van",
+      "trailer_length_ft": 53,
+      "current_city": "",
+      "dispatch_email": "dispatchgohar@gmail.com",
+      "dispatch_phone": "",
+      "w9_legal_name": "",
+      "safety_rating": "",
+      "authority_age_days": null,
+      "insurance_auto_liability": "",
+      "insurance_cargo": "",
+      "factoring_company": "",
+      "eld_provider": "",
+      "tracking_capable": false,
+      "fmcsa_phone_verified": false,
+      "short_haul_day_floor": 950,
+      "cpm_override": null,
+      "signed_dispatch_agreement": false,
+      "variable_cpm": null,
+      "day_rate_target": null,
+      "max_payload_lbs": null,
+      "tarp_equipped": false,
+      "home_base_city": "",
+      "home_time_rule": "",
+      "no_go_states": [],
+      "max_deadhead_pct": null,
+      "min_detention_per_hr": null,
+      "min_tonu": null,
+      "min_layover_per_day": null,
+      "factoring_noa_active": false,
+      "factoring_remit_to": ""
+    }
+  ]
+}

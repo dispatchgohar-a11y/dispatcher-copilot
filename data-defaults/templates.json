@@ -1,0 +1,55 @@
+{
+  "honesty_location": {
+    "say": "I'm based in Pakistan and work US hours on a US number.",
+    "why_ur": "Sach bolo: Pakistan mein hoon aur US hours mein US number par kaam karta hoon"
+  },
+  "fee_explanation": {
+    "say": "My fee is $250 for the full week, paid Monday in advance. That covers the whole week of dispatching — I'll do my best to keep your truck loaded all week, and I won't let you sit idle. If the week ends and I booked zero loads for you, you pay nothing that week.",
+    "why_ur": "Full week ka $250 (Monday advance) — poora hafta load dene ki poori koshish karunga, 0 loads par $0 fee"
+  },
+  "stall_out_of_scope": {
+    "say": "Good question — let me check with my driver for the exact detail and call you right back in sixty seconds.",
+    "why_ur": "Driver se exact detail confirm kar ke 60 second mein wapas call karne ka bolo"
+  },
+  "greeting": {
+    "with_name": "Hi {broker_name}, this is Ali Gohar with Gohar Dispatch.",
+    "default": "Hi, this is Ali Gohar with Gohar Dispatch.",
+    "why_ur": "Broker ko apna naam aur Gohar Dispatch intro do"
+  },
+  "ask_details": {
+    "need_lane_and_rate": "Please share the pickup city, delivery city, miles, and rate.",
+    "need_rate": "My {trailer_length}-foot {equipment_label} is empty and ready now. What does it pay?",
+    "need_miles": "Got it. How many loaded miles is that, and when is pickup?",
+    "need_pickup": "Sounds good. What is the pickup day, time, and timezone?",
+    "why_lane": "Origin, destination, miles aur rate poochho",
+    "why_rate": "Truck ready bata kar rate poochho",
+    "why_miles": "Loaded miles aur pickup time poochho",
+    "why_pickup": "Pickup day, time aur US timezone poochho"
+  },
+  "repeat_broken_audio": {
+    "say": "Sorry, the line broke up. Could you repeat the rate and pickup time?",
+    "why_ur": "Audio saaf nahi aaya — rate aur pickup time dobara poochho"
+  },
+  "carrier_sales": {
+    "opener": "Hi, I'm Ali Gohar with Gohar Dispatch — we find loads and handle the paperwork for carriers like you.",
+    "opener_why_ur": "Carrier ko apna naam Ali Gohar aur Gohar Dispatch intro do — phir 7 second CHUP RAHO",
+    "has_dispatcher": "That's great that you already have help. How is it going with them on rates and empty miles right now?",
+    "has_dispatcher_why_ur": "Unke dispatcher ki burai kabhi mat karo — sirf poochho kaisa chal raha hai aur backup option open rakho",
+    "fee_objection": "My fee is a flat $250 for the full week, paid Monday in advance — never a percentage. If zero loads are booked that week, you pay nothing.",
+    "fee_objection_why_ur": "Empty day se compare karo, 0 load = $0 fee batao — discount mat do aur 'guarantee' mat bolo",
+    "pakistan_trust": "I'm based in Pakistan and work US hours on a US number. You approve every load and price, zero money touches me, and you can cancel anytime.",
+    "pakistan_trust_why_ur": "Pakistan sach bolo + control & cancel rules short mein batao",
+    "send_info": "Happy to email my one-page overview and agreement right over. What lanes work best for your trucks?",
+    "send_info_why_ur": "Info bhejne ka bolo + ek short lane sawal poochho",
+    "need_to_think": "Totally fair. Is the hesitation on the weekly fee, the timing right now, or trusting a new dispatcher?",
+    "need_to_think_why_ur": "Asal wajah samne lao: fee, timing, ya trust — phir trial offer karo",
+    "trial_close": "No long contract at all — let's try just one load or one trial week, and I'll send the agreement within the hour. Does that work for you?",
+    "trial_close_why_ur": "Chhota trial (1 load / 1 week) close karo bina lambay contract ke"
+  },
+  "vetting_rules": {
+    "eld_policy": "We send a live consented ELD tracking link right after booking — we never share ELD login passwords.",
+    "cdl_policy": "The driver shows the physical CDL at the shipper dock at check-in; we don't email license copies pre-booking.",
+    "payment_policy": "Standard broker settlement works fine for our first load together — let's lock the rate con first.",
+    "fmcsa_check": "Please call the phone number listed on FMCSA — it rings right to our team, and our packet goes over in five minutes."
+  }
+}

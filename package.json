@@ -1,0 +1,17 @@
+{
+  "name": "dispatcher-copilot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone Live Call Copilot for US Freight Dispatchers (Laptop-First Chrome PWA + EU WebSocket Proxy)",
+  "scripts": {
+    "dev": "concurrently -n server,pwa -c cyan,green \"npm --prefix server run dev\" \"npm --prefix pwa run dev\"",
+    "build": "npm --prefix server run build && npm --prefix pwa run build",
+    "start": "npm --prefix server run start",
+    "typecheck": "npm --prefix server run typecheck && npm --prefix pwa run typecheck",
+    "test": "node tests/run-tests.mjs",
+    "test:infra": "node tests/infra-scope-d.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
