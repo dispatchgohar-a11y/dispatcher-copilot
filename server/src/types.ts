@@ -483,6 +483,7 @@ export interface CallFacts {
   cargo_damage_noted?: boolean;
   extra_stops?: number;
   needs_tarp?: boolean;
+  load_notes?: string[];
   is_estimate?: boolean;
   estimate_reasons?: string[];
   refused_reason_codes?: string[];

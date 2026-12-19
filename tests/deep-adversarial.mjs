@@ -1870,6 +1870,59 @@ await run('audit-down-road-not-shop','CARRIER_SALES',[
 });
 
 
+// Tests 33-35 collect: split spoken rate + miles quantity, blowout
+// breakdown (not accident), carrier multi-minimum/no-go/drop-hook.
+await run('t33-split-rate-notes','BROKER',[
+ "This is Derek Vance, Vance River Logistics out of Louisville, Kentucky. Do you have a reefer near Louisville?",
+ "Frozen load, Louisville, Kentucky to Atlanta, Georgia, about four hundred and twenty miles. I'm paying eleven",
+ "hundred all in. Temp is minus ten continuous.",
+ "Correction, delivery is Charlotte, North Carolina, same money eleven hundred.",
+ "Fine, sixteen hundred all in, Louisville to Charlotte. Detention seventy five an hour after two hours, TONU two hundred.",
+ "Weight is forty three thousand five hundred, two stops, second stop, Greenville, South Carolina, and driver must scale before leaving.",
+ "Send setup packet, if paperwork is clean we are booked at sixteen hundred.",
+], r=>{
+  eq('t33-split-rate-notes','initial 1100 not 400',r.rate_offered_initial,1100);
+  eq('t33-split-rate-notes','agreed',r.rate_agreed,1600);
+  eq('t33-split-rate-notes','rpm',r.rate_per_mile,3.81);
+  const notes=r.detention_lumper_tonu_notes.join('; ');
+  has('t33-split-rate-notes','weight note',notes,'Weight: 43,500 lbs');
+  has('t33-split-rate-notes','temp note',notes,'Temp: -10 continuous');
+  has('t33-split-rate-notes','stops note',notes,'second stop Greenville, South Carolina');
+  has('t33-split-rate-notes','scale note',notes,'must scale');
+});
+await run('t34-blowout-breakdown','PROBLEM',[
+ "This is Megan Hartley with Hartley Family Transport. My flatbed driver just blew a steer tire on i eighty near mile marker one twelve, load number h f t eight eight one four. He is on the shoulder.",
+ "Correction. It is i eighty in Nebraska, mile marker one twelve, not Iowa. The load is steel coils, tarped. Delivery tomorrow seven AM central in Omaha. Nobody is hurt, but the truck cannot move.",
+ "The tire shop says ninety minutes minimum, maybe two hours. My driver only has two hours left on his clock.",
+ "The receiver said if we miss the seven AM appointment they push us to Monday and charge storage.",
+ "One strap is cut and the tarp is torn from the blowout. A state trooper just pulled up. Do we need a police report if nobody hit anything?",
+ "Are you updating the broker every thirty minutes?",
+ "Mobile tire guy is rolling ETA one hour. Delivery will still be late.",
+], r=>{
+  check('t34-blowout-breakdown','not accident',r.outcome!=='ACCIDENT_INCIDENT',r.outcome);
+  eq('t34-blowout-breakdown','problem type',r.problem_report?.problem_type,'BREAKDOWN');
+  eq('t34-blowout-breakdown','location',r.problem_report?.exact_location,'I-80 mile marker 112, Nebraska');
+  eq('t34-blowout-breakdown','next update 30',r.problem_report?.next_update_time,'In 30 minutes');
+  const notes=r.detention_lumper_tonu_notes.join('; ');
+  has('t34-blowout-breakdown','storage note',notes,'Storage:');
+  has('t34-blowout-breakdown','hos note',notes,'HOS: driver has 2 hours');
+  has('t34-blowout-breakdown','strap note',notes,'strap cut');
+});
+await run('t35-carrier-prefs','CARRIER_SALES',[
+ "This is Ray Sandoval, Sandoval Desert Freight out of Phoenix, Arizona.",
+ "We run three trucks total, two dry vans and one reefer.",
+ "My drivers like Arizona, Nevada, Utah, and Southern California. No Pacific Northwest, no Chicago, no New York, home most weekends.",
+ "Dry van needs at least two ninety a mile all in, reefer three fifty, no deadhead over sixty miles. No touch freight, drop and hook.",
+ "Send me the details in writing. Call me back tomorrow after eight AM Arizona time.",
+], r=>{
+  const prefs=(r.carrier_report?.preferences||[]).join('; ');
+  has('t35-carrier-prefs','no pacific northwest',prefs,'No Pacific Northwest');
+  has('t35-carrier-prefs','drop and hook',prefs,'Drop and hook');
+  has('t35-carrier-prefs','dry van min',prefs,'Minimum $2.90/mi');
+  has('t35-carrier-prefs','reefer min',prefs,'Minimum $3.50/mi (Reefer)');
+});
+
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

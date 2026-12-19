@@ -360,12 +360,21 @@ export function createCallReport(params: {
     outcome === 'BOOKED'
       ? facts.agreed_rate_total ?? facts.broker_offer_total
       : facts.agreed_rate_total ?? facts.broker_offer_total;
-  // Rate-per-mile is an agreed figure: unaccepted offers/counters and
-  // walked-away calls report no RPM.
+  // Rate-per-mile follows the agreed figure (booked or conditional
+  // pending paperwork); unaccepted offers/counters and walked-away
+  // calls report no RPM.
+  const agreedForRpm = facts.agreed_rate_total ?? (outcome === 'BOOKED' ? finalRate : null);
   const rpm =
-    outcome === 'BOOKED' && finalRate && facts.loaded_miles
-      ? Math.round((finalRate / facts.loaded_miles) * 100) / 100
+    agreedForRpm && facts.loaded_miles
+      ? Math.round((agreedForRpm / facts.loaded_miles) * 100) / 100
       : null;
+  const brokerNotes = Array.from(
+    new Set([
+      ...facts.accessorial_notes,
+      ...(facts.weight_lbs ? [`Weight: ${facts.weight_lbs.toLocaleString()} lbs`] : []),
+      ...(facts.load_notes || []),
+    ])
+  );
 
   let nextAction = 'Log completed';
   if (outcome === 'BOOKED') {
@@ -414,7 +423,7 @@ export function createCallReport(params: {
     pickup_datetime_us: facts.pickup_time_us || facts.pickup_time_raw || 'Not specified',
     pickup_datetime_pkt: facts.pickup_time_pkt || 'Not specified',
     delivery_datetime_us: facts.delivery_time_us || facts.delivery_time_raw || 'Not specified',
-    detention_lumper_tonu_notes: facts.accessorial_notes,
+    detention_lumper_tonu_notes: brokerNotes,
     outcome,
     rate_con_received: rateConReceived,
     next_action: nextAction,

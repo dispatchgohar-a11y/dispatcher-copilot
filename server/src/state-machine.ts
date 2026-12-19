@@ -1177,11 +1177,20 @@ export class CallSessionEngine {
     if (
       ex.total_rate === undefined &&
       exWin.total_rate !== undefined &&
-      /\b(?:pays?|paying|pay(?:\s+\w+){0,4}\s+is|rate(?:\s+\w+){0,3}\s+is|rate|make\s+it|go\s+with|offer(?:ing)?|best(?:\s+\w+){0,4}\s+is|deal(?:\s+at)?|booked\s+at|all[- ]in\s+is)\s*$/i.test(
+      (/\b(?:pays?|paying|pay(?:\s+\w+){0,4}\s+is|rate(?:\s+\w+){0,3}\s+is|rate|make\s+it|go\s+with|offer(?:ing)?|best(?:\s+\w+){0,4}\s+is|deal(?:\s+at)?|booked\s+at|all[- ]in\s+is)\s*$/i.test(
         this.trailingClause
-      )
+      ) ||
+        // Split spoken rate: "...I'm paying eleven" / "hundred all in"
+        // — rate cue + dangling number word, completed by this fragment.
+        (/\b(?:pays?|paying|rate|offer(?:ing)?|deal|booked\s+at|make\s+it|go\s+with)\b[^.!?\n]{0,30}\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s*$/i.test(
+          this.trailingClause
+        ) &&
+          /^\s*(?:hundred|thousand|fifty|twenty|thirty|forty|sixty|seventy|eighty|ninety|five)\b/i.test(text)))
     ) {
       ex.total_rate = exWin.total_rate;
+    }
+    if (exWin.load_notes?.length) {
+      ex.load_notes = Array.from(new Set([...(ex.load_notes || []), ...exWin.load_notes]));
     }
     return { ex, evalText: bridged };
   }
@@ -2520,6 +2529,11 @@ export class CallSessionEngine {
     if (this.facts.call_mode !== 'CARRIER_SALES' && ex.deadhead_miles !== undefined) this.facts.deadhead_miles = ex.deadhead_miles;
     if (ex.weight_lbs) this.facts.weight_lbs = ex.weight_lbs;
     if (ex.extra_stops) this.facts.extra_stops = ex.extra_stops;
+    if (ex.load_notes?.length && this.facts.call_mode !== 'CARRIER_SALES') {
+      this.facts.load_notes = Array.from(
+        new Set([...(this.facts.load_notes || []), ...ex.load_notes])
+      );
+    }
     if (ex.needs_tarp) this.facts.needs_tarp = true;
     if (ex.load_number && this.facts.call_mode !== 'CARRIER_SALES') {
       this.facts.load_number = ex.load_number;
@@ -6105,6 +6119,73 @@ export class CallSessionEngine {
           const existIdx = this.facts.accessorial_notes.findIndex((n) => n.startsWith(`${prefix}:`));
           if (existIdx >= 0) this.facts.accessorial_notes[existIdx] = note;
           else this.facts.accessorial_notes.push(note);
+        }
+      }
+      // Load-spec + problem-detail reconciliation: weight/stops/temp
+      // notes, storage/HOS/strap/repair facts, and the update cadence
+      // the speaker actually asked for ("updating every thirty
+      // minutes" beats the default 20-minute next update).
+      if (this.facts.call_mode !== 'CARRIER_SALES') {
+        if (fullEx.weight_lbs && !this.facts.weight_lbs) this.facts.weight_lbs = fullEx.weight_lbs;
+        if (fullEx.load_notes?.length) {
+          this.facts.load_notes = Array.from(
+            new Set([...(this.facts.load_notes || []), ...fullEx.load_notes])
+          );
+        }
+      }
+      if (this.facts.call_mode === 'PROBLEM' || this.facts.call_mode === 'EMERGENCY') {
+        const joined = joinedBrokerSpeech;
+        const addNote = (note: string) => {
+          if (!this.facts.accessorial_notes.includes(note)) {
+            this.facts.accessorial_notes.push(note);
+          }
+        };
+        if (/\bcharge\s+storage\b|\bstorage\s+(?:charge|fee)\b/i.test(joined)) {
+          addNote(
+            /\bpush(?:ed)?\s+(?:us\s+)?to\s+monday\b/i.test(joined)
+              ? 'Storage: receiver may push to Monday and charge storage if appointment missed'
+              : 'Storage: receiver threatened storage charge if appointment missed'
+          );
+        }
+        const hosM = joined.match(
+          /\b(?:only\s+has|has|have)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven)\s+hours?\s+left\s+on\s+(?:his|her|the)\s+(?:hos\s+)?clock\b/i
+        );
+        if (hosM) {
+          const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11 };
+          const n = /^\d+$/.test(hosM[1]) ? Number(hosM[1]) : words[hosM[1].toLowerCase()];
+          if (n) addNote(`HOS: driver has ${n} hour${n === 1 ? '' : 's'} left on clock`);
+        }
+        if (/\bstrap\s+(?:is\s+)?cut\b/i.test(joined) || /\btarp\s+(?:is\s+)?torn\b/i.test(joined)) {
+          const bits = [
+            /\bstrap\s+(?:is\s+)?cut\b/i.test(joined) ? 'strap cut' : '',
+            /\btarp\s+(?:is\s+)?torn\b/i.test(joined) ? 'tarp torn' : '',
+          ].filter(Boolean);
+          addNote(`Cargo damage check: ${bits.join(', ')} — photos needed`);
+          this.facts.cargo_damage_noted = true;
+        }
+        if (/\bsteel\s+coils?\b/i.test(joined)) {
+          addNote(/\btarped\b/i.test(joined) ? 'Cargo: steel coils, tarped' : 'Cargo: steel coils');
+        }
+        const repairM = joined.match(
+          /\b(?:mobile\s+tire(?:\s+guy)?|tire\s+shop|tow(?:\s+truck)?|mechanic|repair)\b[^.!?\n]{0,50}?\b(?:eta|rolling|minimum|out)\b[^.!?\n]{0,30}?\b(one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/i
+        );
+        if (repairM) {
+          addNote(`Repair ETA: ${repairM[1].toLowerCase()} ${repairM[2].toLowerCase()}`);
+        }
+        if (/\bstate\s+trooper\b|\btrooper\s+(?:just\s+)?pulled\s+up\b/i.test(joined)) {
+          addNote(
+            /\bnobody\s+(?:was\s+)?(?:hit|hurt)\b/i.test(joined)
+              ? 'Police: state trooper on scene, nobody hit or hurt'
+              : 'Police: state trooper on scene'
+          );
+        }
+        const cadenceM = joined.match(
+          /\bupdat\w*\b[^.!?\n]{0,50}?\bevery\s+(\d+|fifteen|twenty|thirty|forty|forty[-\s]five|sixty)\s+minutes?\b/i
+        );
+        if (cadenceM) {
+          const words: Record<string, number> = { fifteen: 15, twenty: 20, thirty: 30, forty: 40, 'forty-five': 45, 'forty five': 45, sixty: 60 };
+          const n = /^\d+$/.test(cadenceM[1]) ? Number(cadenceM[1]) : words[cadenceM[1].toLowerCase()];
+          if (n) this.facts.next_update_time = `In ${n} minutes`;
         }
       }
       // Sentence-order acceptance scan, strictly sequential: the last
