@@ -25,11 +25,19 @@ echo [1/6] Purana copilot band kar raha hun...
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'dispatcher-copilot' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 timeout /t 2 /nobreak >nul
 
-echo [2/6] GitHub se naya code la raha hun ^(git pull^)...
-git pull --ff-only
+echo [2/6] GitHub se naya code la raha hun ^(git fetch + reset^)...
+git fetch origin
 if errorlevel 1 (
   echo.
-  echo [ERROR] git pull fail hua. Upar wala message Judge ko bhej do.
+  echo [ERROR] git fetch fail hua. Upar wala message Judge ko bhej do.
+  echo Tumhari .env aur data folder ko kuch nahi hua.
+  pause
+  exit /b 1
+)
+git reset --hard origin/main
+if errorlevel 1 (
+  echo.
+  echo [ERROR] git reset fail hua. Upar wala message Judge ko bhej do.
   echo Tumhari .env aur data folder ko kuch nahi hua.
   pause
   exit /b 1
