@@ -1794,6 +1794,82 @@ await run('audit-repeat-say-varies','CARRIER_SALES',[
   check('audit-repeat-say-varies','no exact repeat of generic line',new Set(generic).size===generic.length,generic.join(' || ')); });
 
 
+// Test 32 miss: suffix-less commodity+equipment company name as its own
+// sentence ("Brenner grain and reefer out of Salina, Kansas") must land
+// in the carrier report next to the owner, with the same-class
+// preferences (washout pay, preferred-lane states, clipped down-till,
+// counted rolling) captured in the existing preference list.
+await run('audit-grain-reefer-company','CARRIER_SALES',[
+ "This is Walter Brenner. Brenner grain and reefer out of Salina, Kansas.",
+ "We run four trucks, two reefers, one dry van and one hopper.",
+ "Minimum three forty five a mile, deadhead under fifty five miles, no-touch freight, washout pay separate.",
+ "Preferred lanes are Kansas, Nebraska, Iowa and Oklahoma.",
+ "Dry van down till Thursday, three rolling right now.",
+ "Send me the info and call me tomorrow.",
+], r=>{
+  eq('audit-grain-reefer-company','owner',r.broker_name,'Walter Brenner');
+  eq('audit-grain-reefer-company','company',r.broker_company,'Brenner Grain and Reefer');
+  eq('audit-grain-reefer-company','carrier_name',r.carrier_report?.carrier_name,'Brenner Grain and Reefer');
+  eq('audit-grain-reefer-company','owner_name',r.carrier_report?.owner_name,'Walter Brenner');
+  eq('audit-grain-reefer-company','home base',r.carrier_report?.home_base,'Salina, KS');
+  eq('audit-grain-reefer-company','trucks',r.carrier_report?.trucks,4);
+  has('audit-grain-reefer-company','hopper in fleet',r.carrier_report?.equipment_label,'hopper');
+  const prefs=(r.carrier_report?.preferences||[]).join('; ');
+  has('audit-grain-reefer-company','min rate pref',prefs,'Minimum $3.45/mi');
+  has('audit-grain-reefer-company','deadhead pref',prefs,'Deadhead limit 55 mi');
+  has('audit-grain-reefer-company','no-touch pref',prefs,'No-touch freight');
+  has('audit-grain-reefer-company','washout pref',prefs,'Washout pay separate');
+  has('audit-grain-reefer-company','preferred lanes pref',prefs,'Preferred lanes: Kansas, Nebraska, Iowa, Oklahoma');
+  has('audit-grain-reefer-company','down till pref',prefs,'Dry Van in shop till Thursday');
+  has('audit-grain-reefer-company','rolling pref',prefs,'3 trucks rolling');
+  check('audit-grain-reefer-company','outcome callback/send', ['CALLBACK','SEND_INFO'].includes(r.outcome), r.outcome);
+  check('audit-grain-reefer-company','no invented lane', (!r.origin||r.origin==='N/A') && (!r.destination||r.destination==='N/A'), `${r.origin}->${r.destination}`);
+});
+await run('audit-grain-reefer-with','CARRIER_SALES',[
+ "This is Walter Brenner with Brenner Grain and Reefer out of Salina, Kansas.",
+ "Send me the info.",
+], r=>{
+  eq('audit-grain-reefer-with','owner',r.broker_name,'Walter Brenner');
+  eq('audit-grain-reefer-with','company',r.broker_company,'Brenner Grain and Reefer');
+  eq('audit-grain-reefer-with','home base',r.carrier_report?.home_base,'Salina, KS');
+});
+await run('audit-blue-mesa-regression','CARRIER_SALES',[
+ "This is Carla Mendez with Blue Mesa Freight out of Amarillo.",
+ "Send me the info.",
+], r=>{
+  eq('audit-blue-mesa-regression','owner',r.broker_name,'Carla Mendez');
+  eq('audit-blue-mesa-regression','company',r.broker_company,'Blue Mesa Freight');
+});
+for (const [label,turn,wantCo] of [
+ ['hopper',"This is Walter Brenner. Brenner Grain and Hopper out of Salina, Kansas.",'Brenner Grain and Hopper'],
+ ['cattle',"This is Hank Miller. Miller Cattle and Flatbed out of Dodge City, Kansas.",'Miller Cattle and Flatbed'],
+ ['comma',"Walter Brenner here. Brenner Grain and Reefer, Salina Kansas.",'Brenner Grain and Reefer'],
+]) {
+  await run('audit-commodity-co-'+label,'CARRIER_SALES',[turn,"Send info."],
+    r=>{ eq('audit-commodity-co-'+label,'company',r.broker_company,wantCo); });
+}
+// A loads phrase is never a company, and its equipment stays fleet.
+await run('audit-grain-loads-not-company','CARRIER_SALES',[
+ "This is Walter Brenner. We run grain and reefer loads out of Salina, Kansas.",
+ "Send me the info.",
+], r=>{
+  eq('audit-grain-loads-not-company','company blank',r.broker_company,'');
+  has('audit-grain-loads-not-company','reefer fleet kept',r.carrier_report?.equipment_label,'reefer');
+});
+// Direction / uncounted rolling / negated lane preference never become
+// availability or preferred-lane preferences.
+await run('audit-down-road-not-shop','CARRIER_SALES',[
+ "This is Dan Reed with Reed Freight. Two reefers.",
+ "The dry van down the road is loaded, we are rolling again. We prefer not to run Kansas and Nebraska lanes.",
+ "Send info.",
+], r=>{
+  const prefs=(r.carrier_report?.preferences||[]).join('; ');
+  check('audit-down-road-not-shop','no shop pref',!/in shop/i.test(prefs),prefs);
+  check('audit-down-road-not-shop','no rolling pref',!/trucks rolling/i.test(prefs),prefs);
+  check('audit-down-road-not-shop','no preferred lanes pref',!/Preferred lanes/i.test(prefs),prefs);
+});
+
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

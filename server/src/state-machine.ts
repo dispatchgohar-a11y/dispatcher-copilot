@@ -3733,14 +3733,14 @@ export class CallSessionEngine {
         return done('Yes, I call the broker right away with the legal HOS reset time and never push a driver past federal hours. You get the same update at the same time.','HOS late: broker update hum karte hain, hours kabhi nahi todte','CARRIER: HOS UPDATE','FAST_PATH');
       }
       if (
-        ex.carrier_preferences_found.some((p) => !/in shop/i.test(p)) &&
+        ex.carrier_preferences_found.some((p) => !/in shop|trucks rolling/i.test(p)) &&
         !/\?/.test(clean) &&
         !ex.is_fee_question
       ) {
         // Echo the specific rules just spoken (min $/mi, no-go places, home
         // day, deadhead cap), never a generic list.
         const rulesEcho = ex.carrier_preferences_found
-          .filter((p) => !/in shop/i.test(p))
+          .filter((p) => !/in shop|trucks rolling/i.test(p))
           .join(', ');
         return done(`Locked in — ${rulesEcho}. I will only pitch loads that respect your rules and pass on anything outside them.`,'Carrier rules note: specific min rate, no-go, home time, deadhead','CARRIER: RULES LOCKED','FAST_PATH');
       }

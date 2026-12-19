@@ -238,6 +238,22 @@ const COMPANY_STOPWORDS = new Set([
   'me', 'us', 'you', 'him', 'her', 'them', 'i', 'we', 'he', 'she', 'they', 'directly', 'only', 'details','tonight','tomorrow','call','send','think','actually','wait',
 ]);
 
+// Equipment / commodity words that can end a suffix-less carrier name:
+// "Pruitt Hotshot and Flatbed", "Brenner Grain and Reefer" (Test 32),
+// "Miller Cattle and Flatbed", "Brenner Grain and Hopper".
+const CO_EQUIP_TAIL =
+  '(?:hotshot|flatbed|reefer|step\\s+deck|dry\\s+van|conestoga|hopper(?:\\s+bottom)?|tanker)';
+const CO_DESCRIPTOR =
+  '(?:grain|cattle|livestock|produce|farm|ranch|dairy|poultry|lumber|aggregate|sand|gravel|steel|oilfield|harvest|seed|feed|hay)';
+const CO_NAME_TAIL = `(?:${CO_DESCRIPTOR}\\s+and\\s+${CO_EQUIP_TAIL}|${CO_EQUIP_TAIL}\\s+and\\s+${CO_DESCRIPTOR}|${CO_DESCRIPTOR}\\s+${CO_EQUIP_TAIL}|${CO_EQUIP_TAIL}(?:\\s+and\\s+${CO_EQUIP_TAIL})?)`;
+// Case-flexible twin for spans where the surname's capital letter is the
+// signal (a global /i would also match lowercase loads phrases).
+const CO_EQUIP_TAIL_CI =
+  '(?:[Hh]otshot|[Ff]latbed|[Rr]eefer|[Ss]tep\\s+[Dd]eck|[Dd]ry\\s+[Vv]an|[Cc]onestoga|[Hh]opper(?:\\s+[Bb]ottom)?|[Tt]anker)';
+const CO_DESCRIPTOR_CI =
+  '(?:[Gg]rain|[Cc]attle|[Ll]ivestock|[Pp]roduce|[Ff]arm|[Rr]anch|[Dd]airy|[Pp]oultry|[Ll]umber|[Aa]ggregate|[Ss]and|[Gg]ravel|[Ss]teel|[Oo]ilfield|[Hh]arvest|[Ss]eed|[Ff]eed|[Hh]ay)';
+const CO_NAME_TAIL_CI = `(?:${CO_DESCRIPTOR_CI}\\s+and\\s+${CO_EQUIP_TAIL_CI}|${CO_EQUIP_TAIL_CI}\\s+and\\s+${CO_DESCRIPTOR_CI}|${CO_DESCRIPTOR_CI}\\s+${CO_EQUIP_TAIL_CI}|${CO_EQUIP_TAIL_CI}(?:\\s+and\\s+${CO_EQUIP_TAIL_CI})?)`;
+
 function isValidCompany(raw: string): boolean {
   const clean = raw.toLowerCase().replace(/[^a-z0-9\s&.-]/g, '').trim();
   if (clean.length < 2) return false;
@@ -255,11 +271,14 @@ function isValidCompany(raw: string): boolean {
   // Transport", "Dry Van Express"); without a company suffix they are an
   // equipment mention, not a company.
   const hasCoSuffix = /\b(?:logistics|freight|transport(?:ation)?|trucking|hauling|haul|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services)\b/i.test(clean);
-  // Equipment-named carrier with no suffix: "Pruitt Hotshot and Flatbed"
-  // (Test 31) is a company; a counted fleet phrase ("three flatbeds")
-  // never is.
-  const equipNamedCo = /^(?!(?:one|two|three|four|five|six|seven|eight|nine|ten|a|an|the|my|our|we|i)\b)[a-z][a-z'-]+\s+(?:hotshot|flatbed|reefer|step deck|dry van|conestoga)(?:\s+and\s+(?:hotshot|flatbed|reefer|step deck|dry van|conestoga))?$/.test(clean);
-  if (!hasCoSuffix && !equipNamedCo && /\b(?:load|reefer|referral|flatbed|dry van|step deck|hotshot|conestoga|miles|pounds|picking up)\b/i.test(clean)) return false;
+  // Equipment/commodity-named carrier with no suffix: "Pruitt Hotshot
+  // and Flatbed" (Test 31), "Brenner Grain and Reefer" (Test 32) are
+  // companies; a counted fleet phrase ("three flatbeds") or a loads
+  // phrase ("run grain and reefer", "grain and reefer") never is.
+  const equipNamedCo = new RegExp(
+    `^(?!(?:one|two|three|four|five|six|seven|eight|nine|ten|a|an|the|my|our|we|i|run|running|haul|hauling|have|has|got|own|operate|need|want|book|find|only|both|all|loads?|trucks?|${CO_DESCRIPTOR}|${CO_EQUIP_TAIL})\\b)(?:[a-z][a-z'-]+\\s+){1,2}${CO_NAME_TAIL}$`
+  ).test(clean);
+  if (!hasCoSuffix && !equipNamedCo && /\b(?:load|reefer|referral|flatbed|dry van|step deck|hotshot|conestoga|hopper|tanker|miles|pounds|picking up)\b/i.test(clean)) return false;
   if (/\b(?:load|referral|miles|pounds|picking up)\b/i.test(clean)) return false;
   // Temperature instructions are never a company ("minus ten degrees").
   if (/\b(?:minus|plus|degrees?|fahrenheit|celsius|temperature)\b/i.test(clean)) return false;
@@ -1572,7 +1591,20 @@ export class EntityExtractor {
       // Company-name spans: equipment inside one is a name, not a fleet.
       const companySpans: Array<[number, number]> = [];
       for (const cm of text.matchAll(
-        /\b(?:[A-Z][A-Za-z0-9&'-]+\s+){0,3}(?:[Ll]ogistics|[Ff]reight|[Tt]ransport(?:ation)?|[Tt]rucking|[Hh]auling|[Hh]eavy\s+[Hh]aul|[Hh]aul|[Bb]rokerage|[Ss]olutions|[Ee]xpress|[Cc]arriers?|[Ll]ines|[Ss]hipping|[Gg]roup|[Pp]artners|[Ss]upply|[Ss]ervices|(?:[Hh]otshot|[Ff]latbed|[Rr]eefer|[Ss]tep\s+[Dd]eck|[Dd]ry\s+[Vv]an|[Cc]onestoga)(?:\s+and\s+(?:[Hh]otshot|[Ff]latbed|[Rr]eefer|[Ss]tep\s+[Dd]eck|[Dd]ry\s+[Vv]an|[Cc]onestoga))?(?=\s+(?:out\s+of|based\s+in)\b))\b/g
+        /\b(?:[A-Z][A-Za-z0-9&'-]+\s+){0,3}(?:[Ll]ogistics|[Ff]reight|[Tt]ransport(?:ation)?|[Tt]rucking|[Hh]auling|[Hh]eavy\s+[Hh]aul|[Hh]aul|[Bb]rokerage|[Ss]olutions|[Ee]xpress|[Cc]arriers?|[Ll]ines|[Ss]hipping|[Gg]roup|[Pp]artners|[Ss]upply|[Ss]ervices|(?:[Hh]otshot|[Ff]latbed|[Rr]eefer|[Ss]tep\s+[Dd]eck|[Dd]ry\s+[Vv]an|[Cc]onestoga|[Hh]opper|[Tt]anker)(?:\s+and\s+(?:[Hh]otshot|[Ff]latbed|[Rr]eefer|[Ss]tep\s+[Dd]eck|[Dd]ry\s+[Vv]an|[Cc]onestoga|[Hh]opper|[Tt]anker))?(?=\s+(?:out\s+of|based\s+in)\b))\b/g
+      )) {
+        companySpans.push([cm.index ?? 0, (cm.index ?? 0) + cm[0].length]);
+      }
+      // Commodity+equipment company name ("Brenner grain and reefer out
+      // of Salina", "Brenner Grain and Reefer, Salina Kansas"): the
+      // equipment word is part of the name, never fleet equipment. The
+      // surname must be capitalized and not a verb/pronoun, so a loads
+      // phrase ("we run grain and reefer loads") is never a span.
+      for (const cm of text.matchAll(
+        new RegExp(
+          `\\b(?!(?:[Ww]e|[Ii]|[Rr]un|[Rr]unning|[Hh]aul(?:ing)?|[Hh]ave|[Gg]ot|[Oo]wn|[Oo]perate)\\b)[A-Z][A-Za-z0-9&'-]+\\s+(?:[A-Z][A-Za-z0-9&'-]+\\s+)?${CO_NAME_TAIL_CI}(?=\\s+(?:out\\s+of|based\\s+in)\\b|\\s*,\\s*[A-Z][a-z]+(?:\\s+(?:[A-Z][a-z]+|[A-Z]{2}))?\\s*(?:[.!?]|$)|\\s*[.!?](?:\\s|$))`,
+          'g'
+        )
       )) {
         companySpans.push([cm.index ?? 0, (cm.index ?? 0) + cm[0].length]);
       }
@@ -1917,7 +1949,7 @@ export class EntityExtractor {
     // at minus ten degrees") is skipped and supplies neither name nor company.
     if (!out.broker_name || !out.broker_company) {
       const nameHereWithRe = new RegExp(
-        `(?:^|[.!?]\\s+|\\b(?:hi|hey|hello|yeah|yes|hola)[,.!]?\\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?(?:\\s+[A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)?)\\s+(?:(?:over\\s+here|here|over|calling|speaking)\\s+)?(?:with|from|at)\\s+([A-Z][A-Za-z0-9&]*(?:\\s+${CO_WORD}){0,3})(?=\\s+(?:i\\s+have|i\\s+got|we\\s+have|got\\s+a|looking|calling|referral|reefer|dry|flatbed)\\b|[.,!?\\n]|$)`,
+        `(?:^|[.!?]\\s+|\\b(?:hi|hey|hello|yeah|yes|hola)[,.!]?\\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?(?:\\s+[A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)?)\\s+(?:(?:over\\s+here|here|over|calling|speaking)\\s+)?(?:with|from|at)\\s+([A-Z][A-Za-z0-9&]*(?:\\s+${CO_WORD}){0,3})(?=\\s+(?:out\\s+of|based\\s+in|and\\s+(?:we|i)\\s+(?:run|have|operate|own)|i\\s+have|i\\s+got|we\\s+have|got\\s+a|looking|calling|referral|reefer|dry|flatbed)\\b|[.,!?\\n]|$)`,
         'gi'
       );
       for (const nameHereWith of text.matchAll(nameHereWithRe)) {
@@ -1959,17 +1991,32 @@ export class EntityExtractor {
     }
 
     // "<Name> here. <Company> heavy haul out of <City>." — company as its
-    // own sentence after the intro, suffix may be lowercase STT.
+    // own sentence after the intro, suffix may be lowercase STT. Also
+    // suffix-less commodity/equipment names: "This is Walter Brenner.
+    // Brenner grain and reefer out of Salina, Kansas." (Test 32).
     if (!out.broker_company && out.broker_name) {
-      const coSentence = text.match(/(?:^|[.!?]\s+)([A-Za-z0-9&]+(?:\s+[A-Za-z0-9&]+){0,3}?\s+(?:heavy\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga)(?:\s+and\s+(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga))?))\s+(?:out\s+of|based\s+in)\b/i);
+      const coSentence = text.match(
+        new RegExp(
+          `(?:^|[.!?]\\s+)([A-Za-z0-9&]+(?:\\s+[A-Za-z0-9&]+){0,3}?\\s+(?:heavy\\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|${CO_NAME_TAIL}))\\s+(?:out\\s+of|based\\s+in)\\b`,
+          'i'
+        )
+      );
       if (coSentence && !/\b(?:with|from|at|this is)\b/i.test(coSentence[1]) && isValidCompany(coSentence[1])) {
         out.broker_company = coSentence[1].trim().split(' ').map((w, i) => (i > 0 && /^and$/i.test(w) ? 'and' : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())).join(' ');
       }
     }
     if (!out.broker_company) {
-      const compMatch = text.match(
-        new RegExp(`\\b(?:with|from|at)\\s+((?:${CO_WORD}\\s+){0,3}${CO_SUFFIX_PATTERN})\\b`, 'i')
-      );
+      // Suffix company ("with Blue Mesa Freight") or suffix-less
+      // commodity/equipment company ("with Brenner Grain and Reefer
+      // out of Salina", Test 32 — Pattern B cannot anchor after
+      // "This is <full name> with ...").
+      const compMatch =
+        text.match(
+          new RegExp(`\\b(?:with|from|at)\\s+((?:${CO_WORD}\\s+){0,3}${CO_SUFFIX_PATTERN})\\b`, 'i')
+        ) ||
+        text.match(
+          new RegExp(`\\b(?:with|from|at)\\s+((?:${CO_WORD}\\s+){1,3}${CO_NAME_TAIL})(?=\\s+(?:out\\s+of|based\\s+in)\\b|[.,!?\\n]|$)`, 'i')
+        );
       if (compMatch && isValidCompany(compMatch[1])) {
         // Intro lock: "John with Summit Express" later in the turn must not
         // pair John's company with an already-locked different intro name.
@@ -1982,7 +2029,19 @@ export class EntityExtractor {
           titleName(namedBefore[1]) !== null &&
           !nameCompatible(namedBefore[1]);
         if (!namedOtherPerson) {
-          out.broker_company = compMatch[1].trim();
+          // Title-case only STT-lowercase words ("brenner grain and
+          // reefer"); verbatim casing otherwise ("TQL", "JB Hunt").
+          out.broker_company = compMatch[1]
+            .trim()
+            .split(' ')
+            .map((w, i) =>
+              i > 0 && /^and$/i.test(w)
+                ? 'and'
+                : w === w.toLowerCase()
+                  ? w.charAt(0).toUpperCase() + w.slice(1)
+                  : w
+            )
+            .join(' ');
         }
       }
     }
@@ -1992,7 +2051,10 @@ export class EntityExtractor {
     // the company even without with/from/at.
     if (!out.broker_company) {
       for (const bareCo of text.matchAll(
-        /(?:^|[.!?]\s+|,\s*)(?![Ww]ith\b|[Ff]rom\b)([A-Z][A-Za-z0-9&'-]+(?:\s+(?![Ww]ith\b|[Ff]rom\b|[Aa]t\b)[A-Za-z0-9&'-]+){0,3}?\s+(?:heavy\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga)(?:\s+and\s+(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga))?))(?=\s*(?:[.,!?]|$|\bout\s+of\b|\bbased\b))/gi
+        new RegExp(
+          `(?:^|[.!?]\\s+|,\\s*)(?![Ww]ith\\b|[Ff]rom\\b)([A-Z][A-Za-z0-9&'-]+(?:\\s+(?![Ww]ith\\b|[Ff]rom\\b|[Aa]t\\b)[A-Za-z0-9&'-]+){0,3}?\\s+(?:heavy\\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|${CO_NAME_TAIL}))(?=\\s*(?:[.,!?]|$|\\bout\\s+of\\b|\\bbased\\b))`,
+          'gi'
+        )
       )) {
         const cand = bareCo[1].trim();
         if (!isValidCompany(cand)) continue;
@@ -2978,6 +3040,27 @@ export class EntityExtractor {
     }
     if (/\bno[-\s]?touch\b|\bdriver\s+(?:doesn'?t|does\s+not|won'?t)\s+touch\b/i.test(text)) addPref('No-touch freight');
     if (/\btarp\s+(?:pay|money|fee)\b[^.!?]{0,30}\b(?:separate|extra|always|on top)\b|\b(?:separate|extra)\s+tarp\s+(?:pay|money|fee)\b|\btarp\s+pay\s+separate\b/i.test(text)) addPref('Tarp pay separate');
+    if (/\bwashout\s+(?:pay|money|fee)\b[^.!?]{0,30}\b(?:separate|extra|always|on top)\b|\b(?:separate|extra)\s+washout\s+(?:pay|money|fee)\b|\bwashout\s+pay\s+separate\b/i.test(text)) addPref('Washout pay separate');
+    {
+      // Explicit preferred-lane states only ("preferred lanes are
+      // Kansas, Nebraska, Iowa and Oklahoma" / "we prefer Kansas,
+      // Nebraska and Iowa lanes"). A bare state list, a lane pitch, or
+      // a negated preference never lands here; at least two states.
+      const stateAlt = [...US_STATE_NAMES].sort((a, b) => b.length - a.length).join('|');
+      const laneList = `((?:${stateAlt})(?:\\s*(?:,|and|or)\\s*(?:${stateAlt})){1,7})`;
+      const prefLanes =
+        text.match(new RegExp(`\\bpreferred\\s+lanes?\\s*(?:are|is|:)?\\s*${laneList}\\b`, 'i')) ||
+        text.match(new RegExp(`\\b(?:we|i)\\s+prefer\\s+(?:running\\s+(?:in\\s+)?)?${laneList}\\s+lanes?\\b`, 'i'));
+      if (prefLanes && !/\bprefer\s+(?:not|no)\b/i.test(text)) {
+        const states = prefLanes[1]
+          .split(/\s*(?:,|\band\b|\bor\b)\s*/i)
+          .map((s) => s.trim().toLowerCase())
+          .filter((s) => US_STATE_NAMES.has(s))
+          .map((s) => s.split(' ').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' '));
+        const unique = [...new Set(states)];
+        if (unique.length >= 2) addPref(`Preferred lanes: ${unique.join(', ')}`);
+      }
+    }
     {
       // Specific no-go areas, never generic: "no Chicago and no East
       // Coast", "stay out of the Northeast", "don't send me to Miami or
@@ -2995,10 +3078,22 @@ export class EntityExtractor {
       else if (/\bno[-\s]?go\s+areas?\b/i.test(text)) addPref('No-go areas');
     }
     {
-      const down = text.match(/\b(step\s+deck|dry\s+van|reefer|flatbed|van|truck)\s+is\s+(?:in\s+the\s+shop|in\s+shop|down|out\s+of\s+service|broken\s+down)\b(?:\s+(?:till|until)\s+(\w+))?/i);
+      // "dry van is down till Thursday" and the clipped "dry van down
+      // till Thursday" (Test 32); bare "down" without till/until is
+      // never enough ("dry van down the road" is a direction).
+      const down =
+        text.match(/\b(step\s+deck|dry\s+van|reefer|flatbed|hotshot|conestoga|hopper|van|truck)\s+is\s+(?:in\s+the\s+shop|in\s+shop|down|out\s+of\s+service|broken\s+down)\b(?:\s+(?:till|until)\s+(\w+))?/i) ||
+        text.match(/\b(step\s+deck|dry\s+van|reefer|flatbed|hotshot|conestoga|hopper|van|truck)\s+(?:in\s+the\s+shop|in\s+shop|out\s+of\s+service|down)\s+(?:till|until)\s+(\w+)/i);
       if (down) {
         const eqLabel = down[1].toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
         addPref(`${eqLabel} in shop${down[2] ? ` till ${down[2][0].toUpperCase()}${down[2].slice(1).toLowerCase()}` : ''}`);
+      }
+      // Counted availability only ("three rolling", "3 trucks rolling
+      // right now"); "rolling again" / "keep rolling" is not a count.
+      const rolling = text.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+(?:trucks?\s+)?rolling\b/i);
+      if (rolling) {
+        const n = /^\d+$/.test(rolling[1]) ? Number(rolling[1]) : ONES[rolling[1].toLowerCase()];
+        if (n && n >= 1 && n <= 50) addPref(`${n} trucks rolling`);
       }
     }
     if (/\b(?:rate\s+per\s+mile|per\s+mile|rpm|what\s+rate\s+can\s+you\s+get|how\s+much\s+(?:a|per)\s+mile|promise.*\$?\d)\b/i.test(text) && !out.loaded_miles) {
