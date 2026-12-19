@@ -73,3 +73,34 @@ export function isBrokerStillSpeaking(params: {
   if (!params.brokerSpeaking) return false;
   return params.now - params.lastBrokerInterimAt < (params.quietMs ?? 700);
 }
+
+/**
+ * Server-sequence watermark guard. Offline directives live at
+ * OFFLINE_SEQ_BASE+ and must NEVER raise the server watermark: if they
+ * did, every later server directive (small seq) would be dropped as
+ * "stale" and SAY THIS would freeze for the rest of the call. A
+ * watermark already in the offline range is itself stale state and is
+ * reset before comparing. A seq-0/turn-0 directive after progress is a
+ * server restart (fresh session): accept it and reset the watermark.
+ */
+export function acceptServerSequence(params: {
+  watermark: number;
+  seq: unknown;
+  turnIndex?: unknown;
+}): { accept: boolean; watermark: number; serverRestart: boolean } {
+  const { seq, turnIndex } = params;
+  let watermark = params.watermark;
+  if (watermark >= OFFLINE_SEQ_BASE) watermark = -1;
+  if (typeof seq !== 'number' || !Number.isFinite(seq)) {
+    return { accept: true, watermark, serverRestart: false };
+  }
+  if (seq >= OFFLINE_SEQ_BASE) {
+    // Offline-range id arriving on the server channel: never let it
+    // raise (freeze) the server watermark.
+    return { accept: true, watermark, serverRestart: false };
+  }
+  const serverRestart = seq === 0 && turnIndex === 0 && watermark > 0;
+  if (serverRestart) return { accept: true, watermark: 0, serverRestart: true };
+  if (seq < watermark) return { accept: false, watermark, serverRestart: false };
+  return { accept: true, watermark: Math.max(watermark, seq), serverRestart: false };
+}

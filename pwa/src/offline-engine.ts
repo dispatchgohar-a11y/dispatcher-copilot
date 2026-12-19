@@ -1,5 +1,5 @@
 import type { CallMode, CarrierProfile, CopilotDirective, EquipmentKey, RateConfig } from './types';
-import { OFFLINE_SEQ_BASE } from './call-infra';
+import { OFFLINE_SEQ_BASE } from './call-infra.ts';
 
 const DEAD_MARKETS = [
   { key: 'miami', label: 'South Florida (Miami / Homestead), FL', exitMiles: 260 },
@@ -23,6 +23,10 @@ const DEAD_MARKETS = [
 // PWA could not tell one offline turn from the next (TTS de-dupe, PEHLE
 // WALA history and sequence guards all keyed on missing ids).
 const offlineSeqBySession = new Map<string, number>();
+
+export function resetOfflineSeqForSession(sessionId: string): void {
+  offlineSeqBySession.delete(sessionId);
+}
 
 export function evaluateOfflineBrowserTurn(params: {
   sessionId: string;
@@ -63,10 +67,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
       ? profile.dispatch_email
       : 'dispatchgohar@gmail.com';
 
-  if (
-    callMode === 'EMERGENCY' ||
-    /\b(accident|crash|911|reefer\s+(?:stopped|failed|not cooling)|receiver\s+(?:rejected|refused)|seal\s+broken|stolen)\b/i.test(text)
-  ) {
+  if (callMode === 'EMERGENCY') {
     const say = /\b(rejected|refused)\b/i.test(lower)
       ? 'Keep the truck at the dock until we get the written rejection reason, seal photo, and BOL notation. I am emailing the broker now.'
       : 'First: is everyone safe and has 911 been called? Send the exact location right now and I will put written notice to the broker.';
@@ -106,10 +107,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
     };
   }
 
-  if (
-    callMode === 'PROBLEM' ||
-    /\b(breakdown|broke down|out of hours|\bhos\b|running late|reefer alarm|in the shop)\b/i.test(text)
-  ) {
+  if (callMode === 'PROBLEM') {
     const say = /\b(hos|out of hours)\b/i.test(lower)
       ? 'Safety and DOT hours come first — stay parked legally at your location. I will confirm your reset time and update the broker.'
       : 'Is the driver parked safely right now? Share the exact location, load number, and current time so I can update the broker.';
@@ -194,7 +192,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
     };
   }
 
-  if (callMode === 'CARRIER_SALES' || /\b(two fifty a week|my truck sits|already have a dispatcher|cousin dispatching|first load\s+(?:is\s+)?free)\b/i.test(text)) {
+  if (callMode === 'CARRIER_SALES') {
     let say = 'I work all week to keep your truck loaded — first load is free, then $250 per week. What lanes work best for you?';
     let why = 'Carrier offline mode: 1st load free + $250/wk pitch';
     let badge = 'CARRIER: TRIAL CLOSE';
@@ -270,10 +268,32 @@ function evaluateOfflineBrowserTurnInternal(params: {
     };
   }
 
-  const rateMatch = text.match(/\$?\s*(\d{1,2},\d{3}|\d{3,5})\b(?!\s*mi)/i);
-  const milesMatch = text.match(/(\d{1,2},\d{3}|\d{2,4})\s*(?:mi|miles)/i);
-  const rate = rateMatch ? Number(rateMatch[1].replace(/,/g, '')) : null;
+  const milesMatch = text.match(/(\d{1,2},\d{3}|\d{2,4})\s*(?:mi|miles)\b/i);
   const miles = milesMatch ? Number(milesMatch[1].replace(/,/g, '')) : null;
+  const rate = ((): number | null => {
+    // Per-mile quote with miles: total = rpm x miles ("$3.25 a mile,
+    // 800 miles" previously read the 800 as the rate).
+    const perMile = text.match(
+      /\$?\s*(\d+(?:\.\d{1,2})?)\s*(?:\/\s*mi\b|per\s+(?:loaded\s+)?mile\b|a\s+mile\b)/i
+    );
+    if (perMile && miles) return Math.round(Number(perMile[1]) * miles);
+    let bare: number | null = null;
+    for (const m of text.matchAll(/(\$)?\s*(\d{1,3}(?:,\d{3})+|\d{3,5})\b/g)) {
+      const tail = text.slice(m.index + m[0].length, m.index + m[0].length + 18);
+      if (/^\s*(?:miles?|mi|lbs?|pounds?|kg|%|percent|trucks?|stops?)\b/i.test(tail)) continue;
+      if (/^\s*(?:\/\s*mi|per\s+mile|a\s+mile)\b/i.test(tail)) continue;
+      const head = text.slice(Math.max(0, m.index - 22), m.index);
+      if (/(?:\bmc|\bdot|\btruck|\bload|\bexit|#|\bweight)\s*(?:number|#)?\s*$/i.test(head)) continue;
+      const v = Number(m[2].replace(/,/g, ''));
+      if (v < 100) continue;
+      if (m[1]) return v; // $-marked total wins immediately
+      // Bare number: only in a rate context, never a year/time/weight.
+      if (bare === null && /\b(?:rate|pay|offer|all[- ]in|total|dollars|best|meet|do)\b/i.test(text)) {
+        bare = v;
+      }
+    }
+    return bare;
+  })();
 
   const deadMatch = DEAD_MARKETS.find((d) => lower.includes(d.key));
   const deadWarning = deadMatch
@@ -283,6 +303,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
   if (/\b(what(?:'s| is)? your name|who am i speaking|what company|dispatch company)\b/i.test(text)) {
     return {
       session_id: sessionId,
+      call_mode: 'BROKER' as const,
       stage: 'GREETING',
       say_this: "I'm Ali Gohar with Gohar Dispatch.",
       why_ur: 'Apna naam Ali Gohar aur Gohar Dispatch batao',
@@ -322,6 +343,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
         : 'dispatchgohar@gmail.com';
     return {
       session_id: sessionId,
+      call_mode: 'BROKER' as const,
       // Giving an email is NOT closing/booking evidence.
       stage: 'DISCOVERY',
       say_this: `You can send the rate confirmation to ${validEmail}.`,
@@ -365,6 +387,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
       : 'Let me confirm that with my driver and call you right back in two minutes.';
     return {
       session_id: sessionId,
+      call_mode: 'BROKER' as const,
       stage: 'DISCOVERY',
       say_this: say,
       why_ur: profile.mc_number ? `Apna MC# ${profile.mc_number} batao` : 'MC# profile mein khali hai!',
@@ -415,19 +438,52 @@ function evaluateOfflineBrowserTurnInternal(params: {
       ? Math.round((((miles + deadMatch.exitMiles) * (eqRule.all_in_avg ?? eqRule.market_high) - 650) / 5)) * 5
       : null;
     const belowRed = Boolean(roundTripTarget && rate < roundTripTarget);
-    const verdict = isShortHaul
-      ? rate >= 1125 && !belowRed ? 'GOOD' : rate >= dayFloor ? 'FAIR' : 'LOW'
-      : rpm >= eqRule.verdict_bands.good_min && !belowRed
-      ? 'GOOD'
-      : rpm >= eqRule.verdict_bands.fair_min && !belowRed
-      ? 'FAIR'
-      : 'LOW';
     const floorRpm = deadMatch ? Math.max(eqRule.default_walk_away_floor_rpm, 2.95) : eqRule.default_walk_away_floor_rpm;
-    const floorTotal = isShortHaul ? dayFloor : Math.round((floorRpm * miles) / 5) * 5;
-    const target = Math.max(
+    const floorTotal = Math.max(
+      isShortHaul ? dayFloor : 0,
+      Math.round((floorRpm * miles) / 5) * 5
+    );
+    const dayTarget = rateConfig?.short_haul?.day_target_usd ?? 1125;
+    // GOOD must clear the floor too, not just the market band.
+    const verdict =
+      rate < floorTotal || belowRed
+        ? 'LOW'
+        : isShortHaul
+        ? rate >= dayTarget
+          ? 'GOOD'
+          : rate >= dayFloor
+          ? 'FAIR'
+          : 'LOW'
+        : rpm >= eqRule.verdict_bands.good_min
+        ? 'GOOD'
+        : rpm >= eqRule.verdict_bands.fair_min
+        ? 'FAIR'
+        : 'LOW';
+    const targetRaw = Math.max(
       floorTotal + 25,
+      isShortHaul ? dayTarget : 0,
       Math.round(((roundTripTarget ?? eqRule.target_counter_1_rpm * miles) * 1.05) / 5) * 5
     );
+    // Counter cap: never greedy past +30% of the offer or +20% of market
+    // (server parity), and never ask LESS than the broker already
+    // offered. Exception: when even +30% cannot clear the floor, the
+    // counter stays at floor+25 and is flagged for a carrier decision
+    // instead of quoting below the floor.
+    const postedCap = Math.floor((rate * 1.3) / 5) * 5;
+    const marketCap =
+      Math.round(
+        (((isShortHaul
+          ? Math.max(dayTarget, (eqRule.all_in_avg ?? eqRule.market_high) * miles)
+          : (eqRule.all_in_avg ?? eqRule.market_high) * miles) *
+          1.2) /
+          5)
+      ) * 5;
+    const counterCap = Math.min(postedCap, marketCap);
+    const belowCapFloorGap = counterCap < floorTotal + 25;
+    let target = belowCapFloorGap ? floorTotal + 25 : Math.min(targetRaw, counterCap);
+    if (!belowCapFloorGap && rate >= floorTotal && target <= rate) {
+      target = Math.min(counterCap, Math.round((rate + 25) / 5) * 5);
+    }
 
     const say =
       verdict === 'GOOD' && !deadMatch
@@ -436,10 +492,14 @@ function evaluateOfflineBrowserTurnInternal(params: {
 
     return {
       session_id: sessionId,
+      call_mode: 'BROKER' as const,
       market_color: marketColor,
-      carrier_decision_flag: belowRed && roundTripTarget
-        ? `CARRIER DECISION NEEDED: ${deadMatch!.label} (RED) offer $${rate.toLocaleString()} is below $${roundTripTarget.toLocaleString()} round-trip target.`
-        : null,
+      carrier_decision_flag:
+        belowRed && roundTripTarget
+          ? `CARRIER DECISION NEEDED: ${deadMatch!.label} (RED) offer $${rate.toLocaleString()} is below $${roundTripTarget.toLocaleString()} round-trip target.`
+          : belowCapFloorGap
+          ? `CARRIER DECISION NEEDED: offer $${rate.toLocaleString()} is far below the $${floorTotal.toLocaleString()} floor — counter $${target.toLocaleString()} needs carrier OK.`
+          : null,
       silence_banner: verdict === 'GOOD' && !deadMatch ? null : 'CHUP RAHO — broker ko bolne do (count to 7)',
       stage: verdict === 'GOOD' && !deadMatch ? 'NUMBER_READBACK' : 'NEGOTIATE_C1',
       say_this: say,
@@ -491,6 +551,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
 
   return {
     session_id: sessionId,
+      call_mode: 'BROKER' as const,
     stage: 'DISCOVERY',
     say_this: 'Could you share the pickup and delivery cities, loaded miles, and what rate it pays?',
     why_ur: 'Offline mode: origin, destination, miles aur rate type karein',

@@ -284,6 +284,10 @@ export const LiveScreen: React.FC<LiveScreenProps> = ({
             <span className="truncate">
               {captureStatus.state === 'recovering'
                 ? 'RECOVERING'
+                : captureStatus.state === 'error'
+                ? 'AUDIO LOST'
+                : captureStatus.state !== 'active'
+                ? 'NOT LIVE'
                 : captureStatus.mode === 'tab_audio'
                 ? 'LIVE (TINE TAB)'
                 : 'LIVE (MIC)'}
@@ -333,6 +337,7 @@ export const LiveScreen: React.FC<LiveScreenProps> = ({
           <button
             type="button"
             onClick={onReplayTts}
+            disabled={ttsMuted}
             data-testid="tts-replay-btn"
             className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
           >
@@ -755,6 +760,7 @@ export const LiveScreen: React.FC<LiveScreenProps> = ({
                 <button
                   type="button"
                   data-testid={`pehle-wala-replay-${idx}`}
+                  disabled={ttsMuted}
                   onClick={() => onReplayPrevious?.(item.say_this)}
                   aria-label={`Hear previous line ${idx + 1} again`}
                   className="flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, Download, FileText, Mail, Printer, X } from 'lucide-react';
 import type { CallOutcome, CallReport } from '../types';
 
@@ -27,10 +27,13 @@ export function buildReadableText(r: CallReport): string {
       ...(r.delivery_datetime_us && r.delivery_datetime_us !== 'N/A'
         ? [`Delivery:        ${r.delivery_datetime_us}`]
         : []),
+      `Broker / Co:     ${r.broker_name || '(blank)'} ${r.broker_company ? `(${r.broker_company})` : ''}`,
       `Broker Notified: ${pr?.broker_notified ? 'YES' : 'NO (pending)'}`,
       `Carrier Decisn:  ${pr?.carrier_decision || 'Pending'}`,
       `Next Update:     ${pr?.next_update_time || 'TBD'}`,
       ...(pr?.written_notice_reminder ? ['Notice Action:   SEND WRITTEN EMAIL NOTICE TO BROKER'] : []),
+      ...(pr?.cargo_damage_noted ? ['BOL Notation:    Note damages/shortage on BOL & photos taken'] : []),
+      `Terms/Notes:     ${r.detention_lumper_tonu_notes.length ? r.detention_lumper_tonu_notes.join('; ') : 'None recorded'}`,
       `Next Action:     ${r.next_action}`,
       '----------------------------------------------------',
       'FULL TRANSCRIPT:',
@@ -57,15 +60,24 @@ export function buildReadableText(r: CallReport): string {
       '----------------------------------------------------',
       `Carrier / Owner: ${cr?.carrier_name || cr?.owner_name || r.broker_name || '(blank)'}${cr?.owner_name && cr?.carrier_name && cr.owner_name !== cr.carrier_name ? ` (Owner: ${cr.owner_name})` : ''}`,
       `Trucks:          ${cr?.trucks ?? 'Not specified'}`,
-      `Equipment:       ${(cr?.equipment_label || (cr?.equipment || r.equipment).replace(/_/g, ' ')).toUpperCase()}`,
+      `Equipment:       ${(cr?.equipment_label || (cr?.equipment || r.equipment || 'Not specified').replace(/_/g, ' ')).toUpperCase()}`,
       `Home Base:       ${cr?.home_base || 'Not specified'}`,
-      `Fee Discussed:   ${cr?.fee_discussed || 'First load free; $250/truck/week (Monday advance, $0 if 0 loads booked)'}`,
+      `Fee Discussed:   ${cr?.fee_discussed || 'Not discussed'}`,
       `Objections:      ${cr?.objections?.length ? cr.objections.join(', ') : 'None logged'}`,
-      ...(cr?.preferences?.length ? [`Preferences:     ${cr.preferences.join(', ')}`] : []),
+      ...(cr?.preferences?.length ? [`Preferences:     ${cr.preferences.join('; ')}`] : []),
       `Next Step:       ${cr?.next_step || r.next_action}`,
       '----------------------------------------------------',
       'FULL TRANSCRIPT:',
       ...(r.transcript_lines?.length ? r.transcript_lines : ['(No transcript recorded)']),
+      ...(r.flux_triggers?.length
+        ? [
+            '----------------------------------------------------',
+            'TURN BOUNDARY LOG (Deepgram Flux):',
+            ...r.flux_triggers.map(
+              (t) => `Turn #${t.turn_index} (seq ${t.sequence_id}) [${t.trigger} · conf ${t.confidence.toFixed(2)}]: ${t.transcript}`
+            ),
+          ]
+        : []),
       '====================================================',
     ].join('\n');
   }
@@ -76,6 +88,11 @@ export function buildReadableText(r: CallReport): string {
     '====================================================',
     `Report ID:       ${r.id}`,
     `Outcome:         ${r.outcome}`,
+    ...(r.is_estimate ? [`Estimate Flag:   ESTIMATE (${(r.estimate_reasons || []).join('; ') || 'Default CPM/rate band used'})`] : []),
+    ...(r.refused_reason_codes?.length ? [`Refused Reasons: ${r.refused_reason_codes.join('; ')}`] : []),
+    ...(r.call_mode ? [`Mode / Tone:     ${r.call_mode} · ${r.broker_tone || 'NEUTRAL'}`] : []),
+    ...(r.market_color ? [`Market Tier:     ${r.market_color}`] : []),
+    ...(r.carrier_decision_flag ? [`Carrier Flag:    ${r.carrier_decision_flag}`] : []),
     `Rate Con Recvd:  ${r.rate_con_received ? 'YES' : 'NO'}`,
     `Call Time (PKT): ${r.started_at_pkt}`,
     `Call Time (US):  ${r.started_at_us}`,
@@ -83,7 +100,7 @@ export function buildReadableText(r: CallReport): string {
     `Broker Name:     ${r.broker_name || '(blank)'}`,
     `Broker Company:  ${r.broker_company || '(blank)'}`,
     `Lane:            ${r.origin} -> ${r.destination}`,
-    `Equipment:       ${r.equipment.replace('_', ' ').toUpperCase()}`,
+    `Equipment:       ${(r.equipment || 'Not specified').replace(/_/g, ' ').toUpperCase()}`,
     `Loaded Miles:    ${r.loaded_miles ?? 'N/A'}`,
     `Deadhead Miles:  ${r.deadhead_miles ?? 'N/A'}`,
     `Initial Offer:   ${r.rate_offered_initial !== null ? `$${r.rate_offered_initial.toLocaleString()}` : 'N/A'}`,
@@ -92,13 +109,34 @@ export function buildReadableText(r: CallReport): string {
     `Pickup (US):     ${r.pickup_datetime_us}`,
     `Pickup (PKT):    ${r.pickup_datetime_pkt}`,
     `Delivery:        ${r.delivery_datetime_us}`,
-    `Terms/Notes:     ${r.detention_lumper_tonu_notes.length ? r.detention_lumper_tonu_notes.join('; ') : 'Standard'}`,
+    `Terms/Notes:     ${r.detention_lumper_tonu_notes.length ? r.detention_lumper_tonu_notes.join('; ') : 'None recorded'}`,
     `Next Action:     ${r.next_action}`,
     '----------------------------------------------------',
     'FULL TRANSCRIPT:',
     ...(r.transcript_lines?.length ? r.transcript_lines : ['(No transcript recorded)']),
+    ...(r.flux_triggers?.length
+      ? [
+          '----------------------------------------------------',
+          'TURN BOUNDARY LOG (Deepgram Flux):',
+          ...r.flux_triggers.map(
+            (t) => `Turn #${t.turn_index} (seq ${t.sequence_id}) [${t.trigger} · conf ${t.confidence.toFixed(2)}]: ${t.transcript}`
+          ),
+        ]
+      : []),
     '====================================================',
   ].join('\n');
+}
+
+export function outcomeOptionsForMode(report: CallReport): CallOutcome[] {
+  const base: CallOutcome[] =
+    report.call_mode === 'CARRIER_SALES'
+      ? ['CALLBACK', 'SEND_INFO', 'BACKUP', 'NOT_FIT', 'WALKED_AWAY', 'NO_ANSWER']
+      : report.call_mode === 'PROBLEM'
+      ? ['IN_PROGRESS', 'PROBLEM_RESOLVED', 'DELAY_UPDATED', 'LOAD_RECOVERED', 'PAPERWORK_PENDING']
+      : report.call_mode === 'EMERGENCY'
+      ? ['IN_PROGRESS', 'EMERGENCY_911_DISPATCHED', 'ACCIDENT_INCIDENT', 'CARGO_THEFT_HOLD', 'LOAD_REJECTED']
+      : ['BOOKED', 'WALKED_AWAY', 'CALLBACK', 'FELL_OFF', 'NO_ANSWER'];
+  return base.includes(report.outcome) ? base : [report.outcome, ...base];
 }
 
 export const PostCallModal: React.FC<PostCallModalProps> = ({
@@ -114,6 +152,19 @@ export const PostCallModal: React.FC<PostCallModalProps> = ({
     pickupReminderSet: false,
     podNoteReady: false,
   });
+  useEffect(() => {
+    setChecklist({
+      rateConChecked: report.rate_con_received,
+      driverEmailSent: false,
+      pickupReminderSet: false,
+      podNoteReady: false,
+    });
+    setCopiedReport(false);
+    setCopiedEmail(false);
+    // Reset per report only; rate_con toggles on the same report must
+    // not wipe checklist progress.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [report.id]);
 
   const copyText = async (txt: string, which: 'report' | 'email') => {
     try {
@@ -165,7 +216,7 @@ export const PostCallModal: React.FC<PostCallModalProps> = ({
         <div className="no-print mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold text-slate-300">Outcome:</span>
-            {(['BOOKED', 'WALKED_AWAY', 'CALLBACK', 'NO_ANSWER'] as CallOutcome[]).map((oc) => (
+            {outcomeOptionsForMode(report).map((oc) => (
               <button
                 key={oc}
                 type="button"
@@ -176,12 +227,12 @@ export const PostCallModal: React.FC<PostCallModalProps> = ({
                     : 'border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
                 }`}
               >
-                {oc.replace('_', ' ')}
+                {oc.replace(/_/g, ' ')}
               </button>
             ))}
           </div>
 
-          {report.call_mode !== 'CARRIER_SALES' && (
+          {report.call_mode === 'BROKER' && (
             <button
               type="button"
               onClick={() =>
@@ -287,7 +338,7 @@ export const PostCallModal: React.FC<PostCallModalProps> = ({
             <div className="sm:col-span-2">
               <span className="text-slate-400">Fee Discussed:</span>{' '}
               <strong className="text-emerald-300">
-                {report.carrier_report?.fee_discussed || 'First load free; $250/truck/week (Monday advance, $0 if 0 loads booked)'}
+                {report.carrier_report?.fee_discussed || 'Not discussed'}
               </strong>
             </div>
             <div className="sm:col-span-2">
@@ -407,7 +458,7 @@ export const PostCallModal: React.FC<PostCallModalProps> = ({
         )}
 
         {/* POST-CALL CHECKLIST + DRIVER EMAIL DRAFT (shown when Broker call is BOOKED) */}
-        {report.call_mode !== 'CARRIER_SALES' && report.outcome === 'BOOKED' && (
+        {report.call_mode === 'BROKER' && report.outcome === 'BOOKED' && (
           <div className="mt-5 space-y-4 rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-4">
             <h3 className="flex items-center gap-2 text-base font-bold text-emerald-300">
               <CheckCircle2 className="h-5 w-5" />

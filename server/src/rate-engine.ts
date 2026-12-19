@@ -128,7 +128,10 @@ export class RateEngine {
       }
       if (ov.origin_region && originMarket?.region === ov.origin_region) {
         isEscapeLoad = true;
-        floorRpm = ov.walk_away_floor_rpm;
+        // An override may RAISE the floor, never lower it below the
+        // equipment/CPM floor already resolved (escape-load discount
+        // is the loadedFloorRpm branch below, not a cheaper floor).
+        floorRpm = Math.max(floorRpm, ov.walk_away_floor_rpm);
       }
     }
 
@@ -389,12 +392,20 @@ export class RateEngine {
     // already clears the target, the counter simply equals the offer.
     const counterLowerBound = Math.max(hardFloorTotal, totalRate >= hardFloorTotal ? totalRate : hardFloorTotal);
     const c1Desired = Math.min(Math.max(c1Upper, counterLowerBound), Math.max(counterLowerBound + (totalRate < counterLowerBound ? step : 0), rawC1));
-    const counter1Total = preciseRound5No00(
+    let counter1Total = preciseRound5No00(
       c1Desired,
       totalRate < hardFloorTotal ? hardFloorTotal + step : counterLowerBound,
       Math.max(c1Upper, counterLowerBound),
       avoid00
     );
+    // preciseRound5No00 rounds to $5: an offer like $2,003 (already above
+    // floor/target) must not become a $2,005 "counter" asking $2 more
+    // than the broker offered, and a counter must never land below the
+    // offer it is countering or below the hard floor.
+    if (totalRate >= hardFloorTotal && counter1Total > totalRate && rawC1 <= totalRate) {
+      counter1Total = totalRate;
+    }
+    if (counter1Total < counterLowerBound) counter1Total = counterLowerBound;
     const counter1Rpm = round2(counter1Total / safeMiles);
 
     // Conditional decreasing concessions: max 40% of gap -> max 25% of remaining gap -> max 15% of remaining gap.

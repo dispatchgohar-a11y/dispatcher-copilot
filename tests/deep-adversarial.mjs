@@ -1629,6 +1629,171 @@ for (const [nm, turns, wantName, wantCo, wantHome] of [
 }
 
 
+// ---- Audit probe fixes (2026-12-19): cancelled/opt-out/callback/email/MC,
+// split lane, multi-load, name traps, preference/equipment/home-base,
+// pickup weekday, rate-con claim, STT rate, problem false positives.
+await run('audit-cancel-long','BROKER',[
+ "This is Erin Moss, Moss Logistics. Nashville Tennessee to Atlanta Georgia, two fifty miles, dry van, one thousand dollars, pickup tomorrow seven AM central.",
+ "Deal, one thousand, send your packet, we're booked.",
+ "Bad news, shipper just cancelled the load. Sorry it's gone, I'll call you on the next one.",
+], r=>{ eq('audit-cancel-long','FELL_OFF',r.outcome,'FELL_OFF'); eq('audit-cancel-long','agreed kept',r.rate_agreed,1000);
+  has('audit-cancel-long','next keep warm',r.next_action,'keep broker warm'); });
+await run('audit-optout-reversal','CARRIER_SALES',[
+ "This is Dale Irwin, Irwin Trucking, Tulsa Oklahoma. One flatbed.",
+ "Remove me from your call list, I already have a dispatcher.",
+ "Hold on, actually my dispatcher just quit yesterday. What was that free load thing again?",
+ "Alright, send me the agreement, I want to try the free first load Monday.",
+], r=>{ check('audit-optout-reversal','revoked not NOT_FIT',r.outcome!=='NOT_FIT',r.outcome);
+  eq('audit-optout-reversal','send info',r.carrier_report?.send_info_requested,true); });
+await run('audit-dont-call-back','CARRIER_SALES',[
+ "This is Tom Becker, Becker Trucking, Green Bay Wisconsin. One dry van.",
+ "No seriously, I'm not interested. Don't call back.",
+], (r,says)=>{ eq('audit-dont-call-back','NOT_FIT',r.outcome,'NOT_FIT');
+  has('audit-dont-call-back','do not call next',r.next_action,'Do not call');
+  check('audit-dont-call-back','goodbye say',says.some(s=>/taking your number off|safe haul/i.test(s)),says.join('|')); });
+await run('audit-callback-tuesday','CARRIER_SALES',[
+ "This is Omar Haddad, Haddad Freight, Detroit Michigan. One dry van.",
+ "Don't call tomorrow, I'm on the road. Call me next Tuesday after five PM eastern.",
+ "Send the info by email in the meantime.",
+], r=>{ has('audit-callback-tuesday','next Tuesday 5pm eastern',r.next_action,'next Tuesday after five PM eastern'); });
+await run('audit-callback-him-six','CARRIER_SALES',[
+ "Hello, this is Maria, I'm answering for my husband Carlos Reyes, he owns Reyes Trucking out of El Paso, he's driving right now.",
+ "He has three trucks, two reefers and a flatbed. Call him after six tonight, he decides everything.",
+], r=>{ has('audit-callback-him-six','after six tonight',r.next_action,'after six tonight'); });
+await run('audit-email-spelled','CARRIER_SALES',[
+ "This is Omar Haddad, Haddad Freight, Detroit Michigan. One dry van.",
+ "Send it to omar at haddad freight dot com, that's O M A R at haddadfreight dot com.",
+ "Call me Monday after you send it.",
+], r=>{ eq('audit-email-spelled','email captured',r.carrier_report?.email,'omar@haddadfreight.com');
+  eq('audit-email-spelled','send info',r.carrier_report?.send_info_requested,true); });
+await run('audit-mc-spoken','CARRIER_SALES',[
+ "This is Omar Haddad, Haddad Freight, Detroit Michigan. One dry van.",
+ "Okay let's start, my MC is one two three four five six seven, send me the agreement.",
+], r=>{ eq('audit-mc-spoken','mc captured',r.carrier_report?.mc_number,'1234567');
+  eq('audit-mc-spoken','send info',r.carrier_report?.send_info_requested,true); });
+await run('audit-split-lane','BROKER',[
+ "This is Amy Fox, Fox Freight. Load picks up in",
+ "Fort Worth",
+ "Texas and delivers to",
+ "Oklahoma City Oklahoma, two hundred miles, dry van, eight hundred dollars, pickup tomorrow seven AM central.",
+ "Eight hundred final, are we booked?",
+], r=>{ eq('audit-split-lane','origin',r.origin,'Fort Worth, TX'); eq('audit-split-lane','dest',r.destination,'Oklahoma City, OK'); });
+await run('audit-split-city','BROKER',[
+ "This is Amy Fox, Fox Freight. Load picks up in Fort Worth Texas and delivers to Oklahoma",
+ "City Oklahoma, two hundred miles, dry van, eight hundred dollars, pickup tomorrow seven AM central.",
+ "Eight hundred final.",
+], r=>{ eq('audit-split-city','dest',r.destination,'Oklahoma City, OK'); });
+await run('audit-multi-load','BROKER',[
+ "This is Sara Quinn, Quinn Logistics. I have two loads, first Chicago to Milwaukee two hundred miles nine hundred, second Chicago to Indianapolis one eighty miles eight fifty, both dry van pickup tomorrow.",
+ "Which one can you cover? The Milwaukee one is more urgent.",
+], (r,says)=>{ eq('audit-multi-load','first lane dest',r.destination,'Milwaukee, WI');
+  eq('audit-multi-load','first rate not mixed',r.rate_offered_initial,900);
+  check('audit-multi-load','confirm first say',says.some(s=>/mix the two loads/i.test(s)),says.join('|')); });
+await run('audit-name-deal','BROKER',[
+ "This is Mike Sanders, Sanders Freight. Atlanta Georgia to Charlotte North Carolina, two forty miles, dry van, pays twelve hundred, pickup today four PM eastern.",
+ "Deal, twelve hundred, send your packet, we're booked.",
+], r=>{ eq('audit-name-deal','name kept',r.broker_name,'Mike Sanders'); eq('audit-name-deal','agreed',r.rate_agreed,1200);
+  check('audit-name-deal','not walked',r.outcome!=='WALKED_AWAY',r.outcome); });
+await run('audit-pref-reversal','CARRIER_SALES',[
+ "Hi, Olga Petrova, Petrova Freight, based in Spokane Washington.",
+ "One reefer. No California ever, and no overnight driving.",
+ "Actually scratch that, California is fine now, my brother moved there. But still no Northeast.",
+ "Send me the details, I'll think about it.",
+], r=>{ eq('audit-pref-reversal','name',r.broker_name,'Olga Petrova');
+  check('audit-pref-reversal','CA removed',!JSON.stringify(r.carrier_report?.preferences).includes('No California'),JSON.stringify(r.carrier_report?.preferences));
+  check('audit-pref-reversal','NE kept',JSON.stringify(r.carrier_report?.preferences).includes('No Northeast'),JSON.stringify(r.carrier_report?.preferences)); });
+await run('audit-equip-sold','CARRIER_SALES',[
+ "This is Henry Osei, Osei Freight, Atlanta Georgia.",
+ "We had four reefers but sold two, now it's two reefers and one dry van we just bought.",
+ "Send me the details, I'll think it over.",
+], r=>{ eq('audit-equip-sold','trucks',r.carrier_report?.trucks,3);
+  has('audit-equip-sold','label',r.carrier_report?.equipment_label,'2x reefer + 1x dry van'); });
+await run('audit-poweronly-box','CARRIER_SALES',[
+ "This is Andre Boateng with Boateng Logistics in Columbus Ohio.",
+ "We run power only, two tractors, plus one twenty six foot box truck. Can you even dispatch box trucks?",
+ "Okay send the info, but don't call me, text only.",
+], r=>{ eq('audit-poweronly-box','trucks',r.carrier_report?.trucks,3);
+  eq('audit-poweronly-box','home',r.carrier_report?.home_base,'Columbus, OH');
+  check('audit-poweronly-box','closing condition',JSON.stringify(r.carrier_report?.closing_conditions||[]).includes('Text only'),JSON.stringify(r.carrier_report)); });
+for (const [label,turn,want] of [
+ ['buffalo',"This is Nina Kowalski, Kowalski Transport, Buffalo, New York. Two dry vans.",'Buffalo, NY'],
+ ['rochester',"This is Nina Kowalski, Kowalski Transport, Rochester, New York. Two dry vans.",'Rochester, NY'],
+ ['memphis-comma',"This is Sam Whitfield, Whitfield Carriers, Memphis, Tennessee. Two dry vans.",'Memphis, TN'],
+ ['memphis-in',"This is Sam Whitfield, Whitfield Carriers in Memphis Tennessee. Two dry vans.",'Memphis, TN'],
+]) {
+  await run('audit-home-'+label,'CARRIER_SALES',[turn,"Send info."],
+    r=>{ eq('audit-home-'+label,'home base',r.carrier_report?.home_base,want); });
+}
+await run('audit-pickup-weekday','BROKER',[
+ "This is Dan Reed, Reed Freight. Chicago Illinois to Dallas Texas, nine hundred miles, dry van, twenty seven hundred, pickup Monday eight AM central.",
+ "Correction, pickup is Tuesday, not Monday.",
+], r=>{ has('audit-pickup-weekday','Tuesday pickup',r.pickup_datetime_us,'Tue'); });
+await run('audit-ratecon-sent','BROKER',[
+ "This is Erin Moss, Moss Logistics. Nashville Tennessee to Atlanta Georgia, two fifty miles, dry van, one thousand dollars, pickup tomorrow seven AM central.",
+ "Okay one thousand, I just sent the rate confirmation to your email, check it and sign it.",
+], r=>{ check('audit-ratecon-sent','not walked',r.outcome!=='WALKED_AWAY',r.outcome);
+  eq('audit-ratecon-sent','agreed',r.rate_agreed,1000);
+  has('audit-ratecon-sent','verify claim',r.next_action,'Verify claimed rate confirmation'); });
+await run('audit-for-four','BROKER',[
+ "This is Dan Reed, Reed Freight. Chicago Illinois to Dallas Texas, nine hundred miles, dry van, pickup tomorrow eight AM central.",
+ "It pays for thousand dollars.",
+ "Four thousand, final.",
+], r=>{ eq('audit-for-four','initial 4000',r.rate_offered_initial,4000); });
+await run('audit-reefer-normal','PROBLEM',[
+ "This is Mark, reefer is at set point, temperature is fine, everything is normal, we are on time for delivery near Tulsa Oklahoma, load number R two.",
+], (r,says)=>{ check('audit-reefer-normal','not delay',r.outcome!=='DELAY_UPDATED',r.outcome);
+  eq('audit-reefer-normal','problem type',r.problem_report?.problem_type,'NO_EMERGENCY'); });
+await run('audit-hypothetical','PROBLEM',[
+ "This is Mark. Hypothetical question, if a hazmat load broke down, what would you do? No emergency, just asking for the future.",
+], r=>{ check('audit-hypothetical','not delay',r.outcome!=='DELAY_UPDATED',r.outcome);
+  eq('audit-hypothetical','problem type',r.problem_report?.problem_type,'NO_EMERGENCY'); });
+await run('audit-rear-end','PROBLEM',[
+ "This is the driver, I just got rear ended on I forty near Little Rock Arkansas, nobody hurt, police are here, load number X one two, dry van.",
+ "Truck is drivable, trailer door is bent a little.",
+], r=>{ eq('audit-rear-end','accident outcome',r.outcome,'ACCIDENT_INCIDENT');
+  eq('audit-rear-end','safety checked',r.problem_report?.safety_911_checked,true); });
+await run('audit-shipper-closed','PROBLEM',[
+ "Driver at shipper in Gary Indiana, gate is closed, shipper is closed, broker is not answering, load number S eight. Do we wait or leave?",
+], r=>{ eq('audit-shipper-closed','TONU',r.outcome,'TONU_CLAIMED');
+  has('audit-shipper-closed','wait decision',r.problem_report?.carrier_decision,'Wait at shipper');
+  has('audit-shipper-closed','next update',r.problem_report?.next_update_time,'15'); });
+await run('audit-broker-late','BROKER',[
+ "This is Dan Reed, Reed Freight. Your driver is three hours late, shipper is threatening to cancel, where is he? Call me back in fifteen minutes with an update.",
+], (r,says)=>{ eq('audit-broker-late','callback outcome',r.outcome,'CALLBACK');
+  has('audit-broker-late','next update broker',r.next_action,'update broker on late driver');
+  check('audit-broker-late','no lane ask',!says.some(s=>/how many loaded miles|what lane/i.test(s)),says.join('|')); });
+await run('audit-are-you-broker','CARRIER_SALES',[
+ "This is Omar Haddad, Haddad Freight, Detroit Michigan. One dry van.",
+ "Wait, are you a broker? Do you have a load for me right now, yes or no?",
+ "Send me the load details then.",
+], (r,says)=>{ check('audit-are-you-broker','dispatcher not broker say',says.some(s=>/dispatcher, not a broker/i.test(s)),says.join('|'));
+  eq('audit-are-you-broker','send info',r.carrier_report?.send_info_requested,true); });
+await run('audit-name-dallas','CARRIER_SALES',[
+ "Hi, Dallas here, Dallas Freight Lines, we're out of Houston Texas.",
+ "Two reefers. Send me the info.",
+], r=>{ eq('audit-name-dallas','name',r.broker_name,'Dallas'); eq('audit-name-dallas','company',r.broker_company,'Dallas Freight Lines'); });
+await run('audit-name-jose','CARRIER_SALES',[
+ "Hola, this is Jose Luis Hernandez Garcia, Hernandez Garcia Trucking, Laredo Texas.",
+ "Three dry vans. Send me the information, call me tomorrow.",
+], r=>{ eq('audit-name-jose','full name',r.broker_name,'Jose Luis Hernandez Garcia'); });
+await run('audit-name-split-robert','CARRIER_SALES',[
+ "Hi this is","Robert","Chen with Chen Brothers Trucking out of","Fresno California.",
+ "We have five dry vans.","Send me the details and call me back tomorrow.",
+], r=>{ eq('audit-name-split-robert','full name',r.broker_name,'Robert Chen'); });
+await run('audit-closing-conditions','CARRIER_SALES',[
+ "This is Nina Kowalski, Kowalski Transport, Buffalo New York. Two dry vans.",
+ "I only pay after the load is delivered, and five percent or nothing. Send the agreement.",
+], r=>{ check('audit-closing-conditions','conditions in report',
+  JSON.stringify(r.carrier_report?.closing_conditions||[]).includes('Pay after delivery'),
+  JSON.stringify(r.carrier_report)); });
+await run('audit-repeat-say-varies','CARRIER_SALES',[
+ "This is Robert Chen with Chen Brothers Trucking out of Fresno California.",
+ "Five dry vans, no","California deliveries though, we only run out of state.",
+ "Send info, call tomorrow.",
+], (r,says)=>{ const generic=says.filter(s=>/what lanes and weekly gross/i.test(s));
+  check('audit-repeat-say-varies','no exact repeat of generic line',new Set(generic).size===generic.length,generic.join(' || ')); });
+
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

@@ -6,8 +6,8 @@ import { HistoryScreen } from './components/HistoryScreen';
 import { LiveScreen } from './components/LiveScreen';
 import { PostCallModal } from './components/PostCallModal';
 import { ProfileConfigScreen } from './components/ProfileConfigScreen';
-import { evaluateOfflineBrowserTurn } from './offline-engine';
-import { isBrokerStillSpeaking, mergeCallReports, shouldArchivePrevious, shouldDropAudioChunk } from './call-infra';
+import { evaluateOfflineBrowserTurn, resetOfflineSeqForSession } from './offline-engine';
+import { acceptServerSequence, isBrokerStillSpeaking, mergeCallReports, shouldArchivePrevious, shouldDropAudioChunk } from './call-infra';
 import type {
   CallbackReminder,
   CallMode,
@@ -73,12 +73,12 @@ export function App() {
   // turn (Groq enhancement after the fast line was spoken, reconnect
   // re-send) must not be spoken over the first.
   const spokenTurnsRef = useRef<Set<string>>(new Set());
-  const repeatSpeakArmedRef = useRef(false);
+  const repeatSpeakArmedRef = useRef<{ text: string; at: number } | null>(null);
   const startingRef = useRef(false);
   const endingRef = useRef(false);
   const callGenRef = useRef(0);
   const callStartedAtRef = useRef<number>(Date.now());
-  const endReportWaiterRef = useRef<{ ws: WebSocket; resolve: (got: boolean) => void } | null>(null);
+  const endReportWaiterRef = useRef<{ ws: WebSocket; resolve: (got: boolean) => void; acked: boolean } | null>(null);
   const lastDirectiveAtRef = useRef(0);
   const prevUserSpeakingRef = useRef(false);
   const sessionIdRef = useRef<string>(`call-${Date.now()}`);
@@ -241,20 +241,21 @@ export function App() {
       // Broker-speaking / Ali-reading gate: never speak over the broker
       // (or over Ali reading aloud). Defer briefly until quiet; a newer
       // directive supersedes the deferred one via the timer reset below.
+      // `force` (Repeat) bypasses de-dupe ONLY — it must never bypass
+      // this gate or the mute check above.
       if (
-        !force &&
-        (isBrokerStillSpeaking({
+        isBrokerStillSpeaking({
           now: Date.now(),
           brokerSpeaking: brokerSpeakingRef.current,
           lastBrokerInterimAt: lastBrokerInterimAtRef.current,
         }) ||
-          prevUserSpeakingRef.current)
+          prevUserSpeakingRef.current
       ) {
         if (deferAttempt >= 8) return; // ~3.2s of speech: line is stale, drop TTS
         if (deferredTtsTimerRef.current) window.clearTimeout(deferredTtsTimerRef.current);
         deferredTtsTimerRef.current = window.setTimeout(() => {
           deferredTtsTimerRef.current = null;
-          maybeSpeakDirective(dir, false, deferAttempt + 1);
+          maybeSpeakDirective(dir, force, deferAttempt + 1);
         }, 400);
         return;
       }
@@ -371,27 +372,51 @@ export function App() {
           // Directive proves server live; only transcript/status proves STT live.
           setBannerSource('server', null);
           const seq = msg.directive.sequence_id;
-          // If server restarted and started a fresh session sequence (seq === 0), reset local watermark
-          if (seq === 0 && msg.directive.turn_index === 0) {
-            highestSequenceIdRef.current = 0;
-          } else if (typeof seq === 'number' && seq < highestSequenceIdRef.current) {
-            return;
-          } else if (typeof seq === 'number' && seq > highestSequenceIdRef.current) {
-            highestSequenceIdRef.current = seq;
+          const seqVerdict = acceptServerSequence({
+            watermark: highestSequenceIdRef.current,
+            seq,
+            turnIndex: msg.directive.turn_index,
+          });
+          if (!seqVerdict.accept) return;
+          highestSequenceIdRef.current = seqVerdict.watermark;
+          if (seqVerdict.serverRestart) {
+            // Server restarted mid-call with a fresh session: spoken-turn
+            // de-dupe and PEHLE WALA history from the dead session would
+            // mute / pollute the new session's lines. Reset both.
+            spokenTurnsRef.current = new Set();
+            lastSpokenKeyRef.current = '';
+            repeatSpeakArmedRef.current = null;
+            topDisplayedRef.current = null;
+            setSayHistory([]);
+            finalTranscriptAccRef.current = '';
+            setLiveTranscript('');
           }
           if (msg.directive.streaming && deferredTtsTimerRef.current) {
             window.clearTimeout(deferredTtsTimerRef.current);
             deferredTtsTimerRef.current = null;
           }
           applyDirective(msg.directive);
-          const forceSpeak = repeatSpeakArmedRef.current;
-          repeatSpeakArmedRef.current = false;
+          // Repeat force applies ONLY to the repeated line itself, briefly:
+          // a new turn arriving instead must not inherit the force.
+          const armed = repeatSpeakArmedRef.current;
+          repeatSpeakArmedRef.current = null;
+          const forceSpeak = Boolean(
+            armed &&
+              Date.now() - armed.at <= 3000 &&
+              (msg.directive.say_this || '').trim() === armed.text
+          );
           maybeSpeakDirective(msg.directive, forceSpeak);
         } else if (msg.type === 'broker_speaking') {
           brokerSpeakingRef.current = true;
           lastBrokerInterimAtRef.current = Date.now();
-          if (Date.now() - lastDirectiveAtRef.current > 150) {
-            ttsSpeakerRef.current?.stop();
+          // Barge-in: the other side is talking — stop TTS now. The old
+          // 150ms grace after TTS start let it talk over a broker who
+          // started speaking right after the line began.
+          repeatSpeakArmedRef.current = null;
+          ttsSpeakerRef.current?.stop();
+        } else if (msg.type === 'end_call_ack') {
+          if (endReportWaiterRef.current?.ws === ws) {
+            endReportWaiterRef.current.acked = true;
           }
         } else if (msg.type === 'transcript') {
           // Transcript arriving proves tab/mic -> server -> speech path is live.
@@ -401,9 +426,8 @@ export function App() {
           if (!msg.is_final && t.length > 0) {
             brokerSpeakingRef.current = true;
             lastBrokerInterimAtRef.current = Date.now();
-            if (Date.now() - lastDirectiveAtRef.current > 150) {
-              ttsSpeakerRef.current?.stop();
-            }
+            repeatSpeakArmedRef.current = null;
+            ttsSpeakerRef.current?.stop();
           }
           if (msg.is_final) brokerSpeakingRef.current = false;
           if (msg.is_final) {
@@ -524,6 +548,7 @@ export function App() {
   const handleStartCallInternal = async (gen: number) => {
     const newSessionId = `call-${Date.now()}`;
     sessionIdRef.current = newSessionId;
+    resetOfflineSeqForSession(newSessionId);
     callStartedAtRef.current = Date.now();
     offlineLinesRef.current = [];
     pendingChunksRef.current = [];
@@ -531,7 +556,7 @@ export function App() {
     highestSequenceIdRef.current = -1;
     lastSpokenKeyRef.current = '';
     spokenTurnsRef.current = new Set();
-    repeatSpeakArmedRef.current = false;
+    repeatSpeakArmedRef.current = null;
     prevUserSpeakingRef.current = false;
     wsOpenCountRef.current = 0;
     sttWasReconnectingRef.current = false;
@@ -601,32 +626,41 @@ export function App() {
 
     let encoder: 'linear16' | 'webm' = 'linear16';
     let actualMode: CaptureMode = captureMode;
+    let captureError: string | null = null;
     try {
       const started = await mgr.start(captureMode);
       encoder = started.encoder;
       actualMode = started.mode;
     } catch (err: any) {
-      setCaptureStatus({
-        state: 'error',
-        mode: captureMode,
-        encoder: 'linear16',
-        userSpeaking: false,
-        message: err?.message || 'Audio capture unavailable — Type-In Fallback Box ready!',
-      });
-      setBannerSource(
-        'capture',
-        err?.message
-          ? /^AUDIO LOST/i.test(err.message)
-            ? err.message
-            : `AUDIO LOST — ${err.message}`
-          : 'AUDIO LOST — Check Tab Audio or Mic'
-      );
+      captureError = err?.message || 'Audio capture unavailable — dobara START dabaein';
     }
 
     if (gen !== callGenRef.current) {
       // Ended/superseded while capture was starting: do not go live.
       mgr.stop();
       if (captureRef.current === mgr) captureRef.current = null;
+      return;
+    }
+    if (captureError) {
+      // Capture failed: the call is NOT live. Previously this still set
+      // callActive + connected the WS and showed LIVE with no audio.
+      // Stay on the pre-call screen with the error visible so Ali can
+      // fix the share/mic and press START again.
+      mgr.stop();
+      if (captureRef.current === mgr) captureRef.current = null;
+      callActiveRef.current = false;
+      setCallActive(false);
+      setCaptureStatus({
+        state: 'error',
+        mode: captureMode,
+        encoder: 'linear16',
+        userSpeaking: false,
+        message: captureError,
+      });
+      setBannerSource(
+        'capture',
+        /^AUDIO LOST/i.test(captureError) ? captureError : `AUDIO LOST — ${captureError}`
+      );
       return;
     }
     activeEncoderRef.current = encoder;
@@ -658,7 +692,7 @@ export function App() {
     callActiveRef.current = false;
     ttsSpeakerRef.current?.stop();
     lastSpokenKeyRef.current = '';
-    repeatSpeakArmedRef.current = false;
+    repeatSpeakArmedRef.current = null;
     if (wsReconnectTimerRef.current) {
       clearTimeout(wsReconnectTimerRef.current);
       wsReconnectTimerRef.current = null;
@@ -686,12 +720,17 @@ export function App() {
     setSayHistory([]);
     clearAllBannerSources();
 
+    resetOfflineSeqForSession(endingSessionId);
     const endingWs = wsRef.current;
     if (endingWs && endingWs.readyState === WebSocket.OPEN) {
-      // Wait for the actual call_report (server flushes the last turn
-      // first) instead of closing after a fixed 900ms and losing it.
+      // Wait for the actual call_report. Server settle path: DG flush
+      // (600ms) + in-flight turns (3s) + pending turn + Groq enhancement
+      // settle (3s) can legitimately exceed the old 6s timeout, which
+      // then invented an offline-guess report while the real one was
+      // still being built. 15s covers the settle with margin.
       // Identity-checked: the timeout can only close THIS call's socket,
       // never a new call started in the meantime.
+      let endCallSent = false;
       const gotReport = await new Promise<boolean>((resolve) => {
         let done = false;
         const finish = (got: boolean) => {
@@ -701,10 +740,11 @@ export function App() {
           if (endReportWaiterRef.current?.ws === endingWs) endReportWaiterRef.current = null;
           resolve(got);
         };
-        const timer = window.setTimeout(() => finish(false), 6000);
-        endReportWaiterRef.current = { ws: endingWs, resolve: finish };
+        const timer = window.setTimeout(() => finish(false), 15000);
+        endReportWaiterRef.current = { ws: endingWs, resolve: finish, acked: false };
         try {
           endingWs.send(JSON.stringify({ type: 'end_call' }));
+          endCallSent = true;
         } catch {
           finish(false);
         }
@@ -718,8 +758,52 @@ export function App() {
         wsRef.current = null;
       }
       if (gotReport) return;
-      // No report arrived (server died mid-end): fall through to the
-      // honest offline report below instead of losing the call record.
+      if (endCallSent) {
+        // The server accepted end_call (ack or not, the send succeeded):
+        // its report is PENDING. Do NOT invent an offline-guess report
+        // with a guessed outcome — poll the server history for the real
+        // report instead and show it when it lands.
+        if (sessionIdRef.current !== endingSessionId) return;
+        setCaptureStatus({
+          state: 'idle',
+          mode: activeModeRef.current,
+          encoder: activeEncoderRef.current,
+          userSpeaking: false,
+          message:
+            'Report server se aa raha hai — History mein check karein. Offline guess report nahi banaya gaya.',
+        });
+        void (async () => {
+          for (const delayMs of [2000, 5000, 10000]) {
+            await new Promise((r) => window.setTimeout(r, delayMs));
+            try {
+              const res = await fetch('/api/calls', { cache: 'no-store' });
+              if (!res.ok) continue;
+              const list = (await res.json()) as CallReport[];
+              const found = Array.isArray(list)
+                ? list.find((c) => c.id === endingSessionId)
+                : undefined;
+              if (found) {
+                await loadLocalData();
+                if (sessionIdRef.current === endingSessionId && !callActiveRef.current) {
+                  setCaptureStatus({
+                    state: 'idle',
+                    mode: activeModeRef.current,
+                    encoder: activeEncoderRef.current,
+                    userSpeaking: false,
+                    message: null,
+                  });
+                  setActiveReport(found);
+                }
+                return;
+              }
+            } catch {
+              // Server still unreachable: keep polling, never guess.
+            }
+          }
+          void loadLocalData();
+        })();
+        return;
+      }
       if (sessionIdRef.current !== endingSessionId) return;
     }
     if (!wasActive) return; // ended during start: no call, no report
@@ -825,7 +909,10 @@ export function App() {
 
   const handleRepeat = () => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      repeatSpeakArmedRef.current = true;
+      repeatSpeakArmedRef.current = {
+        text: (directive?.say_this || '').trim(),
+        at: Date.now(),
+      };
       wsRef.current.send(JSON.stringify({ type: 'repeat' }));
     } else if (directive) {
       const updated: CopilotDirective = {
@@ -920,12 +1007,15 @@ export function App() {
   };
 
   const handleReplayTts = () => {
+    // Mute is mute: replay must not speak while TTS is muted.
+    if (ttsMutedRef.current) return;
     const line =
       directive?.say_this || 'Hi, calling about your posted load — is it still available?';
     ttsSpeakerRef.current?.speak(line);
   };
 
   const handleReplayPreviousLine = (line: string) => {
+    if (ttsMutedRef.current) return;
     if (!line.trim()) return;
     ttsSpeakerRef.current?.speak(line);
   };
@@ -1120,6 +1210,7 @@ export function App() {
 
       {activeReport && (
         <PostCallModal
+          key={activeReport.id}
           report={activeReport}
           onUpdateReport={handleUpdateReport}
           onClose={() => setActiveReport(null)}

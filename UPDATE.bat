@@ -21,9 +21,21 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo [1/6] Purana copilot band kar raha hun...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'dispatcher-copilot' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-timeout /t 2 /nobreak >nul
+rem Remember the OLD server PID so the final health check can prove a
+rem NEW process answered (not the old one still holding the port).
+set "OLD_PID=0"
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "try { $r=Invoke-RestMethod -Uri 'http://127.0.0.1:3001/api/health' -TimeoutSec 2; if($r.ok){[int]$r.pid} else {0} } catch {0}"`) do set "OLD_PID=%%P"
+echo Purana server PID: %OLD_PID% ^(0 = band tha^)
+
+echo [1/6] Purana copilot band kar raha hun ^(port 3001 PID se^)...
+rem Kill ONLY the process LISTENING on port 3001 (by PID), then WAIT
+rem until the port is free. Building over a still-running old server
+rem is how stale dist / locked files / false health warnings happen.
+powershell -NoProfile -Command "$conns=@(Get-NetTCPConnection -LocalPort 3001 -State Listen -ErrorAction SilentlyContinue); if($conns.Count -gt 0){ $pids=@($conns | Select-Object -ExpandProperty OwningProcess -Unique); foreach($procId in $pids){ $p=Get-Process -Id $procId -ErrorAction SilentlyContinue; if(-not $p){continue}; if($p.ProcessName -ne 'node'){Write-Host ('[ERROR] Port 3001 par node nahi, ' + $p.ProcessName + ' (PID ' + $procId + ') hai. Use khud band karo, phir UPDATE dobara chalao.'); exit 2}; Write-Host ('Band kar raha hun: node PID ' + $procId); Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } }; for($i=0;$i -lt 30;$i++){ if(-not (Get-NetTCPConnection -LocalPort 3001 -State Listen -ErrorAction SilentlyContinue)){Write-Host 'Port 3001 free hai.'; exit 0}; Start-Sleep -Milliseconds 500 }; Write-Host '[ERROR] Port 3001 free nahi hua - update rok diya, purana code hi chal raha hoga. Judge ko batao.'; exit 1"
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
 
 echo [2/6] GitHub se naya code la raha hun ^(git fetch + reset^)...
 git fetch origin
@@ -48,18 +60,25 @@ if not exist "data" mkdir "data"
 for %%F in (data-defaults\*.json) do (
   if not exist "data\%%~nxF" copy /y "%%F" "data\%%~nxF" >nul
 )
+rem .txt defaults too (e.g. carrier-agreement.txt) - json-only copy left
+rem a fresh install without the agreement file the server serves.
+for %%F in (data-defaults\*.txt) do (
+  if not exist "data\%%~nxF" copy /y "%%F" "data\%%~nxF" >nul
+)
 if not exist ".env" (
   echo.
   echo [WARNING] .env file nahi mili. .env.example ko copy karke .env banao aur apni keys daalo.
   echo Keys kabhi chat ya GitHub par mat bhejo.
 )
 
-echo [4/6] Packages check kar raha hun...
-if not exist "node_modules" call npm install
+echo [4/6] Packages install kar raha hun ^(package.json badla ho to bhi safe^)...
+rem Always install (root + server + pwa): skipping when node_modules
+rem exists missed new/changed dependencies after an update.
+call npm install
 if errorlevel 1 goto :fail
-if not exist "server\node_modules" call npm --prefix server install
+call npm --prefix server install
 if errorlevel 1 goto :fail
-if not exist "pwa\node_modules" call npm --prefix pwa install
+call npm --prefix pwa install
 if errorlevel 1 goto :fail
 
 echo [5/6] Naya version build kar raha hun...
@@ -67,13 +86,18 @@ call npm run build
 if errorlevel 1 goto :fail
 
 echo [6/6] Copilot start kar raha hun...
-start "Gohar Dispatch Copilot Server" /min cmd /c "cd /d ""%~dp0"" && node server\dist\index.js"
-powershell -NoProfile -Command "$ok=$false; for($i=0;$i -lt 30;$i++){ try { $r=Invoke-RestMethod -Uri 'http://localhost:3001/api/health' -TimeoutSec 2; if($r.ok){$ok=$true; break} } catch {}; Start-Sleep -Seconds 1 }; if($ok){Write-Host 'Health OK: http://localhost:3001'} else {Write-Host '[WARNING] Server start hua lekin health jawab nahi aaya. Judge ko batao.'; exit 1}"
+rem Absolute server path + explicit working folder: works from any cwd.
+start "Gohar Dispatch Copilot Server" /min /d "%~dp0" node "%~dp0server\dist\index.js"
+rem Health on 127.0.0.1 (not localhost): the answering PID must be NEW
+rem (not OLD_PID), must own port 3001, and uptime must be fresh.
+rem Missing API keys are a WARNING (offline/type-in still works), not a
+rem failed update - ok=true means the server process is up.
+powershell -NoProfile -Command "$old=[int]$env:OLD_PID; $last=''; for($i=0;$i -lt 30;$i++){ try { $r=Invoke-RestMethod -Uri 'http://127.0.0.1:3001/api/health' -TimeoutSec 2; if($r.ok){ if([int]$r.pid -eq $old -and $old -ne 0){ $last=('purana PID ' + $old + ' abhi bhi jawab de raha hai') } elseif([int]$r.uptime_sec -gt 180){ $last=('uptime ' + $r.uptime_sec + 's hai - ye abhi start hua server nahi lagta') } else { $owners=@(Get-NetTCPConnection -LocalPort 3001 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); if($owners -contains [int]$r.pid){ Write-Host ('Health OK: http://127.0.0.1:3001 (naya PID ' + $r.pid + ', uptime ' + $r.uptime_sec + 's)'); if(-not $r.deepgram_configured){Write-Host '[WARNING] Deepgram key nahi hai - sirf Offline/Type-In chalega.'}; if(-not $r.groq_configured){Write-Host '[WARNING] Groq key nahi hai - template jawab chalenge.'}; exit 0 }; $last=('health PID ' + $r.pid + ' port owner nahi hai') } } } catch { $last=$_.Exception.Message }; Start-Sleep -Seconds 1 }; Write-Host ('[ERROR] Naya server health par nahi aaya (' + $last + '). Judge ko batao.'); exit 1"
 if errorlevel 1 (
   pause
   exit /b 1
 )
-start "" http://localhost:3001
+start "" http://127.0.0.1:3001
 echo.
 echo DONE. Copilot khul gaya hai. Browser me Ctrl+Shift+R dabao taake naya version aaye.
 pause

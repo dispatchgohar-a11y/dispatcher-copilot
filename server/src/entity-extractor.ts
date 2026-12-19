@@ -38,6 +38,9 @@ const OPT_OUT_PATTERNS: RegExp[] = [
   /\bunsubscribe\b/i,
   /\bopt(?:ed)?\s+out\b/i,
   /\bleave\s+(?:me|us)\s+alone\b/i,
+  /\b(?:do\s+not|don'?t|never)\s+call\s+(?:me\s+|us\s+)?back\b/i,
+  /\b(?:i'?m\s+|we'?re\s+|i\s+am\s+)?not\s+interested\b[^.!?]{0,40}\b(?:don'?t\s+call|do\s+not\s+call|goodbye|bye|stop\s+calling|take\s+me\s+off)\b/i,
+  /\b(?:don'?t\s+call|do\s+not\s+call|goodbye)\b[^.!?]{0,40}\bnot\s+interested\b/i,
 ];
 
 function optOutMatchIsNegated(text: string, matchIndex: number): boolean {
@@ -66,7 +69,7 @@ export function isOptOutText(text: string): boolean {
     const global = new RegExp(re.source, 'gi');
     for (const m of t.matchAll(global)) {
       if (optOutMatchIsNegated(t, m.index ?? 0)) continue;
-      if (emailOnlyPreference && /\b(?:do\s+not|don'?t)\s+contact\b/i.test(m[0])) continue;
+      if (emailOnlyPreference && /\b(?:do\s+not|don'?t)\s+(?:contact|call\s+(?:me\s+)?back)\b/i.test(m[0])) continue;
       return true;
     }
   }
@@ -76,6 +79,13 @@ export function isOptOutText(text: string): boolean {
 /** Explicit reversal of an earlier opt-out (bare send-info does not count). */
 export function isOptOutRevokeText(text: string): boolean {
   const t = text || '';
+  // Broader reversal: hesitation + a reason to re-engage (dispatcher quit,
+  // free-load/trial curiosity, send-agreement-to-try) revokes an opt-out.
+  // A bare send-info with none of these still does not.
+  if (/\b(?:hold\s+on|wait|actually|hang\s+on)\b[^.!?]{0,80}\b(?:dispatcher\s+(?:just\s+)?quit|free\s+(?:first\s+)?load|try\s+(?:it|the|one)|send\s+(?:me\s+)?(?:the\s+)?agreement|tell\s+me|what\s+was\s+that)\b/i.test(t)) return true;
+  if (/\b(?:my\s+)?dispatcher\s+(?:just\s+)?quit\b/i.test(t)) return true;
+  if (/\b(?:send\s+(?:me\s+)?(?:the\s+)?agreement|send\s+it)\b[^.!?]{0,60}\b(?:try|free|start|trial)\b|\b(?:want|wanna|like)\s+to\s+try\b[^.!?]{0,40}\b(?:free|load|trial|it)\b|\btry\s+the\s+free\s+(?:first\s+)?load\b/i.test(t)) return true;
+  if (/\b(?:what\s+was\s+that|tell\s+me\s+about|explain)\b[^.!?]{0,40}\bfree\s+(?:first\s+)?load\b/i.test(t)) return true;
   return /\b(?:changed\s+my\s+mind|you\s+can\s+(?:call|contact|text)\s+me|keep\s+(?:calling|my\s+number)|call\s+me\s+(?:after\s+all|anytime|any\s+time)|send\s+(?:me\s+)?(?:the\s+)?(?:info|details)(?:\s+by\s+email)?\s+after\s+all|no[.!?,]?\s+wait|wait[.!?,]?\s+sorry|actually[.!?,]?\s+wait|sorry[.!?,]?\s+that\s+(?:was\s+rude|came\s+out\s+wrong)|that\s+came\s+out\s+wrong|explain[^.!?]{0,40}one\s+more\s+time|how\s+does\s+(?:the\s+)?free\s+first\s+load\s+work|call\s+me\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow)|never\s+mind|scratch\s+that|ignore\s+that|take\s+that\s+back|forget\s+(?:that|i\s+said\s+that)|don'?t\s+(?:take\s+me\s+off|remove\s+(?:me|my\s+number)|stop\s+calling)|do\s+not\s+(?:take\s+me\s+off|remove\s+(?:me|my\s+number)|stop\s+calling)|not\s+telling\s+you\s+to\s+stop|keep\s+me\s+on\s+(?:your|the)\s+list|stay\s+on\s+(?:your|the)\s+list|it'?s\s+(?:okay|ok|fine)\s+to\s+(?:call|contact)\s+me)\b/i.test(t);
 }
 
@@ -155,6 +165,12 @@ export interface ExtractedEntities {
   /** Spelling correction ("D-E-L-G-A-D-O, Delgado, not Delgato"): the
    *  wrong token is replaced in the stored name/company by the caller. */
   spelling_correction?: { correct: string; wrong?: string };
+  carrier_email?: string;
+  carrier_mc?: string;
+  rate_con_sent_claim?: boolean;
+  multi_load?: boolean;
+  no_emergency?: boolean;
+  normal_update?: boolean;
 }
 
 const ONES: Record<string, number> = {
@@ -554,6 +570,10 @@ export function hasAccessorialTerm(text: string, kind: 'detention' | 'lumper'): 
 export function normalizeSttMishears(text: string): string {
   let out = text;
   out = out.replace(/\bdead\s+head\b/gi, 'deadhead');
+  // STT homophones in rate position only: "for thousand dollars" = four
+  // thousand, "ate hundred" = eight hundred. Plain "for" elsewhere stays.
+  out = out.replace(/\bfor\s+(thousand|hundred)\b(?=\s*(?:dollars?|bucks|all[- ]in|final|flat)?\b)/gi, 'four $1');
+  out = out.replace(/\bate\s+(hundred|thousand)\b/gi, 'eight $1');
   out = out.replace(
     /\bdrive\s+vans?\b/gi,
     (m) => (/vans$/i.test(m) ? 'dry vans' : 'dry van')
@@ -766,6 +786,15 @@ export function findNoGoPlaces(text: string): NoGoHit[] {
 /** Places the carrier explicitly likes / has no problem with. */
 export function findPositivePlaces(text: string): string[] {
   const labels: string[] = [];
+  // Preference reversal: "scratch that, California is fine now" /
+  // "California is fine now, still no Northeast" — place-first form.
+  {
+    const placeAlt0 = NO_GO_PLACES.map(([pat]) => pat).join('|');
+    for (const m of (text || '').matchAll(new RegExp(`\\b(${placeAlt0})\\s+(?:is\\s+)?(?:fine|okay|ok|good)(?:\\s+now)?\\b`, 'gi'))) {
+      const lab = NO_GO_PLACES.find(([pat]) => new RegExp(`^(?:${pat})$`, 'i').test(m[1].trim()))?.[1];
+      if (lab && !labels.includes(lab)) labels.push(lab);
+    }
+  }
   const placeAlt = NO_GO_PLACES.map(([pat]) => pat).join('|');
   const labelFor = (raw: string): string | undefined =>
     NO_GO_PLACES.find(([pat]) => new RegExp(`^(?:${pat})$`, 'i').test(raw.trim()))?.[1];
@@ -1361,6 +1390,42 @@ export function isPureBackchannel(text: string): boolean {
   );
 }
 
+/** Spelled/spoken email: "omar at haddad freight dot com",
+ *  "O M A R at haddadfreight dot com", or a plain address. */
+export function extractSpokenEmail(text: string): string | undefined {
+  const plain = (text || '').match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/);
+  if (plain) return plain[0].toLowerCase();
+  const t = text || '';
+  // Spelled local part wins: single letters separated by spaces/hyphens.
+  const spelled = t.match(/(?<![A-Za-z'])([A-Za-z](?:[\s-][A-Za-z]){1,30})\s+at\s+([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,3}?)\s+dot\s+(com|net|org|io|co|biz|info)\b/i);
+  if (spelled) {
+    const local = spelled[1].replace(/[\s-]/g, '').toLowerCase();
+    const domain = spelled[2].replace(/\s+/g, '').toLowerCase();
+    if (local.length >= 2 && domain.length >= 2) return `${local}@${domain}.${spelled[3].toLowerCase()}`;
+  }
+  const spoken = t.match(/\b(?:send(?:\s+it)?\s+to|email(?:\s+is)?|address\s+is|to)\s+([A-Za-z0-9._%+-]+)\s+at\s+([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,3}?)\s+dot\s+(com|net|org|io|co|biz|info)\b/i)
+    || t.match(/\b([A-Za-z0-9._%+-]{2,})\s+at\s+([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,3}?)\s+dot\s+(com|net|org|io|co|biz|info)\b/i);
+  if (spoken && !/^(?:look|looking|least|once|all|the|a|an)$/i.test(spoken[1])) {
+    const domain = spoken[2].replace(/\s+/g, '').toLowerCase();
+    return `${spoken[1].toLowerCase()}@${domain}.${spoken[3].toLowerCase()}`;
+  }
+  return undefined;
+}
+
+/** Spoken MC: "my MC is one two three four five six seven" / "MC 1234567". */
+export function extractSpokenMc(text: string): string | undefined {
+  const t = text || '';
+  const digit = t.match(/\bMC\s*(?:#|number|is|:)?\s*(\d{5,8})\b/i);
+  if (digit) return digit[1];
+  const words: Record<string,string> = {zero:'0',oh:'0',o:'0',one:'1',two:'2',three:'3',four:'4',five:'5',six:'6',seven:'7',eight:'8',nine:'9'};
+  const m = t.match(/\bMC\s*(?:#|number|is|:)?\s*((?:(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)[\s,-]*){5,8})/i);
+  if (m) {
+    const digits = m[1].toLowerCase().split(/[\s,-]+/).filter(Boolean).map((w)=>words[w]).join('');
+    if (digits.length>=5 && digits.length<=8) return digits;
+  }
+  return undefined;
+}
+
 export class EntityExtractor {
   constructor(private readonly locationEngine: LocationEngine) {}
 
@@ -1501,7 +1566,7 @@ export class EntityExtractor {
         if (/couple/.test(t)) return 2;
         if (t === 'half a dozen') return 6;
         if (/dozen/.test(t)) return 12;
-        const n = ONES[t];
+        const n = ONES[t] ?? TENS[t];
         return n !== undefined && n >= 1 ? n : undefined;
       };
       // Company-name spans: equipment inside one is a name, not a fleet.
@@ -1568,11 +1633,20 @@ export class EntityExtractor {
           continue;
         }
         if (/^\s*(?:\?|no\b|nope\b)/i.test(after) && /\b(?:do\s+you|have\s+you|any)\b/i.test(before)) continue;
+        // Sold-change: mentions before "sold" in the same sentence are the
+        // OLD fleet ("had four reefers but sold two, now two reefers...").
+        {
+          const sentEnd = text.slice(matchIdx).search(/[.!?\n]/);
+          const sentRest = sentEnd >= 0 ? text.slice(matchIdx, matchIdx + sentEnd) : text.slice(matchIdx);
+          if (/\bsold\b/i.test(sentRest) && /\bnow\b/i.test(sentRest)) continue;
+          if (/\bhad\b[^.!?\n,;]{0,24}$/i.test(before) && /\b(?:sold|now)\b/i.test(sentRest)) continue;
+        }
         // Past fleet: "used to run reefers", "sold our flatbeds last
         // year", "previously reefers", "had reefers before".
         if (
-          /\b(?:used\s+to|previously|formerly|in\s+the\s+past|sold|got\s+rid\s+of|gave\s+up|no\s+longer\s+(?:run|have|own)|last\s+(?:year|month)\s+(?:we\s+)?(?:had|ran|owned))\b[^.!?\n]{0,48}$/i.test(before) ||
-          /\b(?:sold|got\s+rid\s+of)\b[^.!?\n]{0,24}$/i.test(before)
+          (/\b(?:used\s+to|previously|formerly|in\s+the\s+past|sold|got\s+rid\s+of|gave\s+up|no\s+longer\s+(?:run|have|own)|last\s+(?:year|month)\s+(?:we\s+)?(?:had|ran|owned))\b[^.!?\n]{0,48}$/i.test(before) ||
+          /\b(?:sold|got\s+rid\s+of)\b[^.!?\n]{0,24}$/i.test(before)) &&
+          !/\bnow\b[^.!?\n,;]{0,24}$/i.test(before)
         ) {
           continue;
         }
@@ -1604,6 +1678,15 @@ export class EntityExtractor {
           if (key === 'reefer') firstEnum = 'reefer';
           else if (key === 'dry_van') firstEnum = 'dry_van';
           else if (['flatbed', 'step_deck', 'conestoga', 'hotshot', 'curtain_side', 'rgn', 'lowboy', 'car_hauler'].includes(key)) firstEnum = 'flatbed';
+        }
+      }
+      // "power only, two tractors, plus one box truck": tractor count is
+      // the power-only count, so trucks total 2 + 1, never just the box.
+      {
+        const po = list.find((e) => e.equipment === 'power_only');
+        if (po && po.count === undefined) {
+          const tr = text.match(/\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty)\s+(?:tractors?|power\s+units?)\b/i);
+          if (tr) po.count = countOf(tr[1].toLowerCase());
         }
       }
       if (list.length > 0) {
@@ -1642,7 +1725,7 @@ export class EntityExtractor {
       'make', 'making', 'put', 'leave', 'leaving', 'minus', 'plus', 'degree', 'degrees',
       'send','sending','call','calling','think','thinking','details','detail','tonight','tomorrow','actually','wait','sorry','plain','simple','hear','listen',
       // Imperative adjective phrases are never a name: "Be honest with me" (Test 31).
-      'be','honest','straight','careful','serious','patient','quiet','calm','me','us','him','her','them','you','my','your',
+      'be','honest','straight','careful','serious','patient','quiet','calm','me','us','him','her','them','you','my','your','deal','booked','agreed','confirmed','final','fifteen','hundred','thousand','dollars',
     ]);
     const titleName = (raw: string): string | null => {
       const words = raw.trim().replace(/,/g, ' ').split(/\s+/).filter(Boolean);
@@ -1731,12 +1814,34 @@ export class EntityExtractor {
         }
       }
     }
+    // Explicit name forms the 2-word patterns truncate: 3-4 word names
+    // ("Jose Luis Hernandez Garcia"), name-comma-company ("Olga Petrova,
+    // Petrova Freight"), and a city-word single name ("Dallas here,
+    // Dallas Freight Lines").
+    {
+      const multi = text.match(/\b(?:this is|my name is|i'?m|i am)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){2,3})\s*(?:,|\s+with\b|\s+from\b)/);
+      if (multi && !/\b(?:logistics|freight|transport|trucking|lines|carriers?)\b/i.test(multi[1])) {
+        out.broker_name = multi[1].trim();
+      } else {
+        const commaCo = text.match(/(?:^|[.!?]\s+|\b(?:hi|hey|hello|yeah|yes|hola)[,.!]?\s+|\b(?:this is|i am|i'm|my name is)\s+)([A-Z][a-z]+\s+[A-Z][a-z]+)\s*,\s*([A-Z][A-Za-z0-9&]*(?:\s+[A-Za-z0-9&]+){0,3}?\s+(?:logistics|freight|transport(?:ation)?|trucking|hauling|lines|carriers?|express|group)(?:\s+(?:lines|group))?)\b/i);
+        if (commaCo && titleName(commaCo[1]) && isValidCompany(commaCo[2])) {
+          out.broker_name = titleName(commaCo[1])!;
+          if (!out.broker_company) out.broker_company = commaCo[2].trim();
+        } else {
+          const hereSingle = text.match(/(?:^|[.!?]\s+|\b(?:hi|hey|hello|yeah|yes)[,.!]?\s+)([A-Z][a-z]+)\s+here\s*,\s*([A-Z][A-Za-z0-9&]*(?:\s+[A-Za-z0-9&]+){0,3}?\s+(?:logistics|freight|transport(?:ation)?|trucking|hauling|lines|carriers?|express|group)(?:\s+(?:lines|group))?)\b/i);
+          if (hereSingle && isValidCompany(hereSingle[2]) && !/^(?:this|that|the|we|i|it|deal|okay|yes|yeah)$/i.test(hereSingle[1])) {
+            out.broker_name = hereSingle[1].charAt(0).toUpperCase() + hereSingle[1].slice(1).toLowerCase();
+            if (!out.broker_company) out.broker_company = hereSingle[2].trim();
+          }
+        }
+      }
+    }
     const fullNameIntro =
       text.match(
         /\b(?:this is|my name is|my name'?s|name'?s|name is|i'?m|i am)\s+([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)\s+([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)(\s*,?\s*(?:jr|sr|ii|iii|iv)\.?)?(?=\s+(?:with|from|at|here|calling|speaking|over)\b|\s*[,.;!?]|$)/i
       ) ||
       text.match(
-        /(?:^|[.!?]\s+|\b(?:hi|hey|hello)[,.!]?\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)\s+([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)\s+(?:(?:over\s+here|here|over|calling|speaking)\s+)?(?:with|from|at)\s+\S+/i
+        /(?:^|[.!?]\s+|\b(?:hi|hey|hello|yeah|yes|hola)[,.!]?\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)\s+([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)\s+(?:(?:over\s+here|here|over|calling|speaking)\s+)?(?:with|from|at)\s+\S+/i
       );
     if (fullNameIntro) {
       mergeName(`${fullNameIntro[1]} ${fullNameIntro[2]}${fullNameIntro[3] || ''}`);
@@ -1783,7 +1888,7 @@ export class EntityExtractor {
     // and blocks the real intro. Rejected candidates are skipped, not fatal.
     if (!out.broker_name || !out.broker_company) {
       const commaIntroRe = new RegExp(
-        `(?:^|[.!?]\\s+|\\b(?:hi|hey|hello)[,.!]?\\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?(?:\\s+[A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)?)\\s*[,\\u2013\\u2014-]\\s*([A-Z][A-Za-z0-9&]*(?:\\s+${CO_WORD}){0,3})\\s*(?:[.,!?\\n]|$)`,
+        `(?:^|[.!?]\\s+|\\b(?:hi|hey|hello|yeah|yes|hola)[,.!]?\\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?(?:\\s+[A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)?)\\s*[,\\u2013\\u2014-]\\s*([A-Z][A-Za-z0-9&]*(?:\\s+${CO_WORD}){0,3})\\s*(?:[.,!?\\n]|$)`,
         'gi'
       );
       for (const commaIntro of text.matchAll(commaIntroRe)) {
@@ -1812,7 +1917,7 @@ export class EntityExtractor {
     // at minus ten degrees") is skipped and supplies neither name nor company.
     if (!out.broker_name || !out.broker_company) {
       const nameHereWithRe = new RegExp(
-        `(?:^|[.!?]\\s+|\\b(?:hi|hey|hello)[,.!]?\\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?(?:\\s+[A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)?)\\s+(?:(?:over\\s+here|here|over|calling|speaking)\\s+)?(?:with|from|at)\\s+([A-Z][A-Za-z0-9&]*(?:\\s+${CO_WORD}){0,3})(?=\\s+(?:i\\s+have|i\\s+got|we\\s+have|got\\s+a|looking|calling|referral|reefer|dry|flatbed)\\b|[.,!?\\n]|$)`,
+        `(?:^|[.!?]\\s+|\\b(?:hi|hey|hello|yeah|yes|hola)[,.!]?\\s+)([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?(?:\\s+[A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)?)\\s+(?:(?:over\\s+here|here|over|calling|speaking)\\s+)?(?:with|from|at)\\s+([A-Z][A-Za-z0-9&]*(?:\\s+${CO_WORD}){0,3})(?=\\s+(?:i\\s+have|i\\s+got|we\\s+have|got\\s+a|looking|calling|referral|reefer|dry|flatbed)\\b|[.,!?\\n]|$)`,
         'gi'
       );
       for (const nameHereWith of text.matchAll(nameHereWithRe)) {
@@ -2269,7 +2374,17 @@ export class EntityExtractor {
       }
     }
 
-    const textWithoutAccessorialAmounts = text
+    // Multi-load pitch ("first Chicago-Milwaukee 900, second Chicago-
+    // Indianapolis 850"): rate/miles/lane belong to the FIRST load until
+    // the broker picks the other; never mix the second rate onto it.
+    const multiSecondIdx = (() => {
+      if (!/\b(?:two|2|three|3)\s+loads?\b|\bfirst\b[^.!?]{0,120}\bsecond\b/i.test(text)) return -1;
+      const m = text.match(/\bsecond\b/i);
+      return m ? (m.index ?? -1) : -1;
+    })();
+    if (multiSecondIdx > 0) out.multi_load = true;
+    const rateText = multiSecondIdx > 0 ? text.slice(0, multiSecondIdx) : text;
+    const textWithoutAccessorialAmounts = rateText
       .replace(/\b(?:lumper|lumber|detention|attention|tonu|layover)(?:\s+\w+){0,3}\s*(?:is|of|at)?\s*\$?(?:\d{2,4}|one\s+fifty|two\s+fifty|forty|fifty|sixty|seventy|seventy[- ]five|eighty|ninety|hundred|one\s+hundred|two\s+hundred)\b/gi, '')
       // Per-mile amounts are not totals ("four fifty a mile" != $450 total)
       .replace(new RegExp(`\\b(?:${RPM_AMOUNT})\\s*(?:dollars?\\s*)?(?:a|per)\\s+mile\\b`, 'gi'), ' ')
@@ -2487,7 +2602,13 @@ export class EntityExtractor {
       }
       return undefined;
     };
-    if (pickupResched) {
+    // Weekday-only correction: "pickup is Tuesday, not Monday" (same time
+    // implied) — the new weekday is the pickup day, never the negated one.
+    const weekdayCorr = text.match(/\bpickup\s+(?:is\s+)?(?:on\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b[^.!?]{0,30}\bnot\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i)
+      || text.match(/\bcorrection\b[^.!?]{0,40}\bpickup\s+(?:is\s+)?(?:on\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i);
+    if (weekdayCorr && !/\d{1,2}(?::\d{2})?\s*(?:am|pm)/i.test(text.slice(weekdayCorr.index ?? 0, (weekdayCorr.index ?? 0) + weekdayCorr[0].length + 24))) {
+      out.pickup_time_raw = weekdayCorr[1].toLowerCase();
+    } else if (pickupResched) {
       out.pickup_time_raw = normalizeTimeStr(pickupResched[1]);
     } else if (resolvedPickup && !/\bsometime|whenever\b/i.test(pickScopes.join(' '))) {
       out.pickup_time_raw = resolvedPickup;
@@ -2649,19 +2770,38 @@ export class EntityExtractor {
       const totalEq = out.equipment_list.reduce((a, e) => a + (e.count || 0), 0);
       if (totalEq > 0) out.carrier_trucks_count = totalEq;
     }
+    // Explicit "<City> <State>" / "<City>, <State>" after a company or a
+    // based/in/out-of cue is the home base verbatim — never collapsed to
+    // the state market ("Buffalo New York" is not "New York, NY",
+    // "Memphis Tennessee" / "Columbus Ohio" are not blank).
+    if (!out.total_rate && !out.loaded_miles) {
+      const STATE_ABBR: Record<string,string> = {alabama:'AL',alaska:'AK',arizona:'AZ',arkansas:'AR',california:'CA',colorado:'CO',connecticut:'CT',delaware:'DE',florida:'FL',georgia:'GA',hawaii:'HI',idaho:'ID',illinois:'IL',indiana:'IN',iowa:'IA',kansas:'KS',kentucky:'KY',louisiana:'LA',maine:'ME',maryland:'MD',massachusetts:'MA',michigan:'MI',minnesota:'MN',mississippi:'MS',missouri:'MO',montana:'MT',nebraska:'NE',nevada:'NV','new hampshire':'NH','new jersey':'NJ','new mexico':'NM','new york':'NY','north carolina':'NC','north dakota':'ND',ohio:'OH',oklahoma:'OK',oregon:'OR',pennsylvania:'PA','rhode island':'RI','south carolina':'SC','south dakota':'SD',tennessee:'TN',texas:'TX',utah:'UT',vermont:'VT',virginia:'VA',washington:'WA','west virginia':'WV',wisconsin:'WI',wyoming:'WY'};
+      const stateAlt = Object.keys(STATE_ABBR).sort((a,b)=>b.length-a.length).join('|');
+      const hbRe = new RegExp(`\\b(?:logistics|freight|transport(?:ation)?|trucking|hauling|lines|carriers?|express|group|based|out\\s+of|in)\\s*,?\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z]+){0,2}?)\\s*,?\\s+(${stateAlt})\\b`, 'gi');
+      for (const m of laneText.matchAll(hbRe)) {
+        const city = m[1].trim().replace(/^(?:in|based\s+in|out\s+of)\s+/i, '');
+        if (/^(?:the|a|an|based|out|in|no|not|only)$/i.test(city)) continue;
+        if (US_STATE_NAMES.has(city.toLowerCase())) continue;
+        const before = laneText.slice(Math.max(0,(m.index??0)-24), m.index??0);
+        if (/\b(?:to|deliver\w*|going|no|avoid|not)\s*$/i.test(before)) continue;
+        if (!out.carrier_home_base || /\b(?:correction|actually|not\s+based|moved\s+to)\b/i.test(laneText)) {
+          out.carrier_home_base = `${city}, ${STATE_ABBR[m[2].toLowerCase()]}`;
+        }
+      }
+    }
     for (const homeBaseMatch of laneText.matchAll(/\b(?:(?:home\s+base(?:\s+is)?|domiciled(?:\s+in)?|headquartered(?:\s+in)?)\s+|(?:trucks?|vans?|reefers?|flatbeds?|units?|we(?:'re| are)|i(?:'m| am)|based|trucking|transport|freight|lines)\s+(?:out\s+of|based\s+(?:in|out\s+of)|running\s+out\s+of|in)\s+)([A-Z][a-zA-Z.\s]{2,28}?)(?=[.,!?\n]|\s+(?:and|who|what|i\b|we\b)|$)/gi)) {
       const rawHb = homeBaseMatch[1].trim().replace(/[,.]$/, '');
       if (/^(?:based|not|only|rolling|shop|total|one|two|three|four|five|right|now|the|a|an|is|are|in|out)\b/i.test(rawHb)) continue;
       const mktHb = this.locationEngine.findMarketInText(rawHb);
       // Last valid home-base mention wins on correction; a negated city
       // ("not based in Chicago, based in Dallas") is blanked in laneText.
-      if (mktHb) {
+      if (mktHb && !/,\s*[A-Z]{2}$/.test(out.carrier_home_base || '')) {
         out.carrier_home_base = this.formatHomeBaseLabel(mktHb, rawHb);
       } else {
         const stateAbbr: Record<string, string> = { missouri: 'MO', texas: 'TX', oklahoma: 'OK', kansas: 'KS', arkansas: 'AR', colorado: 'CO', 'new mexico': 'NM', arizona: 'AZ', california: 'CA', ohio: 'OH', indiana: 'IN', illinois: 'IL', tennessee: 'TN', georgia: 'GA', florida: 'FL', alabama: 'AL', louisiana: 'LA', mississippi: 'MS', kentucky: 'KY', nebraska: 'NE', iowa: 'IA', minnesota: 'MN', wisconsin: 'WI', michigan: 'MI', pennsylvania: 'PA', virginia: 'VA', 'north carolina': 'NC', 'south carolina': 'SC', 'new york': 'NY' };
         const after = laneText.slice((homeBaseMatch.index || 0) + homeBaseMatch[0].length);
         const st = after.match(/^\s*,\s*(Missouri|Texas|Oklahoma|Kansas|Arkansas|Colorado|New Mexico|Arizona|California|Ohio|Indiana|Illinois|Tennessee|Georgia|Florida|Alabama|Louisiana|Mississippi|Kentucky|Nebraska|Iowa|Minnesota|Wisconsin|Michigan|Pennsylvania|Virginia|North Carolina|South Carolina|New York)\b/i);
-        out.carrier_home_base = st ? `${rawHb}, ${stateAbbr[st[1].toLowerCase()]}` : rawHb;
+        if (!/,\s*[A-Z]{2}$/.test(out.carrier_home_base || '')) out.carrier_home_base = st ? `${rawHb}, ${stateAbbr[st[1].toLowerCase()]}` : rawHb;
       }
     }
     if (!out.carrier_home_base && !out.total_rate && !out.loaded_miles) {
@@ -2883,7 +3023,7 @@ export class EntityExtractor {
     }
 
     const noEmailInstruction = /\b(?:no\s+emails?|don'?t\s+email\s+me|do\s+not\s+email\s+me|not\s+by\s+email|no\s+email\s+please)\b/i.test(text);
-    if (!noEmailInstruction && /\b(send\s+(?:me\s+)?(?:the\s+)?(?:info|details|agreement|packet|overview)|send\s+(?:the\s+)?(?:info|something\s+in\s+writing|agreement\s+in\s+writing)|something\s+in\s+writing|in\s+writing|send\s+it\s+over|(?<!don'?t\s|do\s+not\s)email\s+me|text\s+me|send\s+packet|website|i\s+want\s+(?:the\s+)?(?:info|details))\b/i.test(text) && !out.total_rate && !out.origin && (!out.profile_request || out.profile_request === 'EMAIL')) {
+    if (!noEmailInstruction && /\b(send\s+(?:me\s+)?(?:the\s+)?(?:info|details|agreement|packet|overview)|send\s+it\s+to\s+\S+\s+at\s+\S+\s+dot\s+\w+|send\s+(?:the\s+)?(?:info|something\s+in\s+writing|agreement\s+in\s+writing)|something\s+in\s+writing|in\s+writing|send\s+it\s+over|(?<!don'?t\s|do\s+not\s)email\s+me|text\s+me|send\s+packet|website|i\s+want\s+(?:the\s+)?(?:info|details))\b/i.test(text) && !out.total_rate && !out.origin && (!out.profile_request || out.profile_request === 'EMAIL')) {
       out.carrier_objection = 'SEND_INFO';
       addObj('Send Info / Agreement in Writing');
     } else if (/\b(think\s+(?:about|on)\s+it|need\s+to\s+think|talk\s+to\s+my\s+partner|(?<!don'?t\s|do\s+not\s)call\s+(?:me|you)\s+(?:back\s+)?(?:tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week)|maybe\s+later|not\s+ready\s+yet)\b/i.test(text) && !out.total_rate && (!out.profile_request || out.profile_request === 'EMAIL')) {
@@ -2913,16 +3053,18 @@ export class EntityExtractor {
     // so the due day is Friday only.
     const isPhoneNumberQuestion =
       /\b(?:what(?:'s| is)?\s+(?:your\s+)?(?:phone\s+)?(?:number|cell)|your\s+(?:phone\s+)?number|what\s+number\s+can\s+i|best\s+number\s+to\s+(?:call|reach)|number\s+to\s+call\s+you)\b/i.test(text);
-    const cbMatch = isPhoneNumberQuestion
-      ? null
-      : text.match(/\b((?:call\s*(?:(?:me|you)\s*)?back|call\s+me|call)\s*(?:in\s*(?:\d+|one|two|three|four|five|six|seven)\s*(?:min(?:ute)?s?|hours?|days?)(?:\s+at\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|tomorrow(?:\s+(?:morning|afternoon|evening))?(?:\s+at\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday|later|this afternoon|next week|at\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)(?:\s+(?:morning|afternoon|evening))?(?:\s+at\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?(?:\s+(?:eastern|central|mountain|pacific|ET|CT|MT|PT))?|try\s*(?:me|again)\s*(?:in|at|tomorrow)[^.!?\n]*)/i);
-    if (cbMatch) {
-      const beforeCb = text.slice(Math.max(0, (cbMatch.index ?? 0) - 16), cbMatch.index ?? 0);
-      if (!/\b(?:don'?t|do\s+not|never|no)\s*$/i.test(beforeCb)) {
+    if (!isPhoneNumberQuestion) {
+      const cbRe = /\b((?:call\s*(?:(?:me|you|him|her|them)\s*)?(?:back\s*)?|call)\s*(?:in\s*(?:\d+|one|two|three|four|five|six|seven)\s*(?:min(?:ute)?s?|hours?|days?)(?:\s+at\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|(?:next\s+)?(?:tomorrow|today|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week)(?:\s+(?:morning|afternoon|evening))?(?:\s+(?:at|after)\s*(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:am|pm))?)?(?:\s+(?:eastern|central|mountain|pacific|ET|CT|MT|PT))?|(?:after|at)\s*(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:am|pm))?(?:\s+(?:tonight|today|tomorrow|eastern|central|mountain|pacific|ET|CT|MT|PT))?|later|this afternoon)(?:\s+(?:morning|afternoon|evening))?(?:\s+at\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?(?:\s+(?:eastern|central|mountain|pacific|ET|CT|MT|PT))?|try\s*(?:me|again)\s*(?:in|at|tomorrow)[^.!?\n]*)/gi;
+      for (const cbMatch of text.matchAll(cbRe)) {
+        const beforeCb = text.slice(Math.max(0, (cbMatch.index ?? 0) - 16), cbMatch.index ?? 0);
+        // "Don't call tomorrow. Call me next Tuesday..." — skip the negated
+        // instruction, keep scanning for the real one.
+        if (/\b(?:don'?t|do\s+not|never|no)\s*$/i.test(beforeCb)) continue;
         out.callback_request = cbMatch[1]
           .replace(/,?\s*\bnot\s+(?:tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|today)\b/gi, '')
           .replace(/\s+/g, ' ')
           .trim();
+        break;
       }
     }
 
@@ -2961,9 +3103,15 @@ export class EntityExtractor {
     }
 
     const isHypotheticalOrPastScreening =
-      /\b(?:last\s+(?:month|week|year)|if\s+(?:a|my|the)\s+driver|what\s+would\s+you(?:\s+have)?|do\s+you\s+(?:call|handle|fight|talk))\b/i.test(
-        text
-      ) && /\?/.test(text);
+      (/\b(?:last\s+(?:month|week|year)|if\s+(?:a|my|the)\s+driver|what\s+would\s+you(?:\s+have)?|do\s+you\s+(?:call|handle|fight|talk))\b/i.test(text) && /\?/.test(text)) ||
+      /\bhypothetical(?:ly)?\b|\bno\s+emergency\b|\bjust\s+asking\b[^.!?]{0,40}\b(?:future|hypothetical)\b|\bwhat\s+would\s+you\s+do\b[^.!?]{0,60}\bif\b/i.test(text);
+    if (isHypotheticalOrPastScreening) out.no_emergency = true;
+    // Normal update is not a problem: temp at set point, everything
+    // normal, on time — no alarm/rising/shutdown language.
+    const normalUpdate =
+      /\b(?:everything\s+(?:is\s+)?normal|all\s+normal|temp(?:erature)?\s+is\s+(?:fine|normal|stable)|set\s*point\s+is\b[^.!?]{0,40}\beverything\s+normal|just\s+updating\s+you|on\s+time\s+for\s+delivery)\b/i.test(text) &&
+      !/\b(?:alarm|rising|climbing|shut\s+down|stopped|broke|accident|late|delay)\b/i.test(text);
+    if (normalUpdate) { out.normal_update = true; out.no_emergency = true; }
 
     // 11. Dispatcher Problems Playbook Extractors (Emergency, Carrier/Driver Problem, Broker Problem, Paperwork, Stop/Tarp/Opt-Out)
     // Reefer spoilage risk: temperature climbing (spoken or digits), a
@@ -2979,7 +3127,7 @@ export class EntityExtractor {
         /\btemp(?:erature)?\b[^.!?\n]{0,30}(?:\d|thirty|forty|fifty|sixty|seventy|eighty|ninety)/i.test(text) &&
         !/\b(?:minus|negative|below\s+zero)\b/i.test(text)) ||
       /\b(reefer\s+(?:units?\s+)?(?:stop(?:ped)?|shut(?:ting)?\s*down|fail(?:ed|ing)|not\s+cooling|died|down)|(?:unit|compressor)\s+down)\b/i.test(text);
-    if (reeferSpoilage && !isHypotheticalOrPastScreening) {
+    if (reeferSpoilage && !isHypotheticalOrPastScreening && !normalUpdate) {
       out.reefer_spoilage_risk = true;
     }
     // A near miss with nobody hurt is not an accident emergency.
@@ -2993,9 +3141,9 @@ export class EntityExtractor {
     const conditionalRejection =
       /\b(?:will|would|might|may|could|going\s+to|threaten\w*\s+to)\b[^.!?\n]{0,40}\breject\w*\b/i.test(text) &&
       !/\b(?:rejected|refused)\b/i.test(text);
-    if (isHypotheticalOrPastScreening) {
-      // Carrier screening hypothetical ("Last month my reefer broke down — what would you have done?") must NEVER trigger active EMERGENCY/PROBLEM mode
-    } else if (!nearMissOnly && /\b(accident|crash(?:ed)?|wreck|hit\s+(?:a|by)|roll(?:ed)?\s*over|collision|911|ambulance|police\s+(?:report|called))\b/i.test(text)) {
+    if (isHypotheticalOrPastScreening || normalUpdate) {
+      // Carrier screening hypothetical / normal update ("Last month my reefer broke down — what would you have done?") must NEVER trigger active EMERGENCY/PROBLEM mode
+    } else if (!nearMissOnly && /\b(accident|crash(?:ed)?|wreck|rear[- ]ended|got\s+hit|hit\s+(?:a|by|from\s+behind)|roll(?:ed)?\s*over|collision|911|ambulance|police\s+(?:report|called|are\s+here|on\s+(?:the\s+)?scene))\b/i.test(text)) {
       out.emergency_kind = 'ACCIDENT';
     } else if (/\b(stolen|cargo\s+theft|seal\s+(?:was\s+|is\s+)?(?:broken|missing|cut)|cargo\s+(?:is\s+)?missing|trailer\s+was\s+opened|trailer\s+broken\s+into|lock\s+cut)\b/i.test(text)) {
       out.emergency_kind = 'THEFT_SEAL';
@@ -3017,7 +3165,7 @@ export class EntityExtractor {
       out.emergency_kind = 'ABANDONED_LOAD';
     }
 
-    if (isHypotheticalOrPastScreening) {
+    if (isHypotheticalOrPastScreening || normalUpdate) {
       // Do not flip a Carrier Sales or Broker discovery call into PROBLEM mode for a hypothetical question
     } else if (reeferSpoilage || /\b(reefer\s+alarm|alarm\s+code|error\s+code|defrost\s+issue|temp(?:erature)?\s+fluctuat)\b/i.test(text)) {
       out.problem_kind = 'REEFER_ALARM';
@@ -3031,7 +3179,7 @@ export class EntityExtractor {
       out.problem_kind = 'HOME_TIME';
     } else if (/\b(driver\s+(?:quit|refus(?:es|ed|ing)\s+(?:the\s+)?load)|won'?t\s+take\s+it)\b/i.test(text)) {
       out.problem_kind = 'DRIVER_QUIT_REFUSE';
-    } else if (/\b(not\s+answering|no\s+answer|won'?t\s+pick\s+up|driver\s+(?:ghosted|ghosting|is\s+ghosting)|ghosting|haven'?t\s+heard\s+from\s+driver|tracking\s+stopped)\b/i.test(text)) {
+    } else if (/\b(driver\s+(?:is\s+)?(?:not\s+answering|ghosted|ghosting|is\s+ghosting)|no\s+answer\s+from\s+(?:the\s+)?driver|won'?t\s+pick\s+up|ghosting|haven'?t\s+heard\s+from\s+driver|tracking\s+stopped)\b/i.test(text) && !/\bbroker\s+is\s+not\s+answering\b/i.test(text)) {
       out.problem_kind = 'GHOSTING';
     } else if (/\b(in\s+the\s+shop|repair\s+shop|dealer\s+service|mechanic\s+until)\b/i.test(text)) {
       out.problem_kind = 'TRUCK_IN_SHOP';
@@ -3182,7 +3330,7 @@ export class EntityExtractor {
     if (/\btarp(?:s|ed|ing)?\b/i.test(text)) {
       out.needs_tarp = true;
     }
-    if (/\b(?:driver\s+is\s+(?:safe|ok|okay)|911\s+(?:is\s+)?(?:called|on\s+the\s+way)|police\s+(?:here|on\s+scene|called)|nobody\s+(?:is\s+)?hurt)\b/i.test(text)) {
+    if (/\b(?:driver\s+is\s+(?:safe|ok|okay)|911\s+(?:is\s+)?(?:called|on\s+the\s+way)|police\s+(?:are\s+here|here|on\s+(?:the\s+)?scene|called)|nobody\s+(?:is\s+)?hurt)\b/i.test(text)) {
       out.safety_confirmed = true;
     }
     // Exact problem location: highway + exit/mile marker + state/city in
@@ -3313,6 +3461,11 @@ export class EntityExtractor {
         candidates.sort((a, b) => a.score - b.score || a.index - b.index);
         out.location_mention = candidates[candidates.length - 1].label;
       }
+    }
+    out.carrier_email = extractSpokenEmail(text);
+    out.carrier_mc = extractSpokenMc(text);
+    if (/\b(?:i\s+(?:just\s+)?sent|sent|emailed)\b[^.!?]{0,40}\brate\s*con(?:firmation)?\b|\brate\s*con(?:firmation)?\s+(?:is\s+)?(?:sent|in\s+your\s+(?:email|inbox))\b|\bcheck\s+(?:it\s+)?and\s+sign\b/i.test(text)) {
+      out.rate_con_sent_claim = true;
     }
     if (isOptOutText(text)) {
       out.carrier_opted_out = true;

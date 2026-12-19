@@ -56,15 +56,18 @@ export class AudioCaptureManager {
 
   setTtsSuppression(suppress: boolean): void {
     this.ttsSuppressed = suppress;
-    // WebM: dropping chunks while TTS speaks tears the stream (missing
-    // clusters, timestamp jump). Pause instead — no chunks are produced
-    // and resume continues the same valid WebM stream. (linear16 sends
-    // explicit silence frames; WebM has no silence-chunk equivalent.)
+    // WebM TTS suppression is MIC_FALLBACK ONLY: in tab_audio the TTS
+    // plays into Ali's headphones and is not in the captured tab stream,
+    // so pausing the recorder there only deletes broker speech.
+    // Mic mode: dropping chunks while TTS speaks tears the WebM stream
+    // (missing clusters, timestamp jump). Pause instead — no chunks are
+    // produced and resume continues the same valid WebM stream.
+    // (linear16 sends explicit silence frames; WebM has no equivalent.)
     const recorder = this.mediaRecorder;
     if (!recorder) return;
     try {
-      if (suppress && recorder.state === 'recording') recorder.pause();
-      else if (!suppress && recorder.state === 'paused') {
+      if (suppress && this.activeMode === 'mic_fallback' && recorder.state === 'recording') recorder.pause();
+      else if ((!suppress || this.activeMode !== 'mic_fallback') && recorder.state === 'paused') {
         this.lastChunkAt = Date.now();
         recorder.resume();
       }

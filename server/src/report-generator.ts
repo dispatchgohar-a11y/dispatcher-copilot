@@ -263,7 +263,16 @@ export function createCallReport(params: {
         preferences,
         next_step: nextStep,
         send_info_requested: Boolean(facts.carrier_send_info_requested),
-      },
+        ...(((facts as unknown as Record<string, unknown>).carrier_email)
+          ? { email: (facts as unknown as Record<string, unknown>).carrier_email as string, carrier_email: (facts as unknown as Record<string, unknown>).carrier_email as string }
+          : {}),
+        ...(((facts as unknown as Record<string, unknown>).carrier_mc)
+          ? { mc_number: (facts as unknown as Record<string, unknown>).carrier_mc as string, carrier_mc: (facts as unknown as Record<string, unknown>).carrier_mc as string }
+          : {}),
+        ...(((facts as unknown as Record<string, unknown>).closing_conditions)
+          ? { closing_conditions: (facts as unknown as Record<string, unknown>).closing_conditions as string[] }
+          : {}),
+      } as import('./types.js').CarrierReportDetails,
       driver_email_draft: '',
       transcript_lines: transcriptLines,
       flux_triggers: fluxTriggers,
@@ -367,6 +376,8 @@ export function createCallReport(params: {
     nextAction = facts.callback_requested_text
       ? `Follow up: ${facts.callback_requested_text}`
       : 'Call broker back at scheduled follow-up time';
+  } else if (outcome === 'FELL_OFF') {
+    nextAction = 'Load fell off / cancelled — keep broker warm for next load on this lane';
   } else if (outcome === 'WALKED_AWAY') {
     nextAction = 'No booking — keep broker warm for better lane rate';
   } else if (outcome === 'NO_ANSWER') {
@@ -440,6 +451,9 @@ export function formatReadableReportTxt(r: CallReport): string {
       `Fee Discussed:   ${cr?.fee_discussed || 'Not discussed'}`,
       `Objections:      ${cr?.objections?.length ? cr.objections.join(', ') : 'None logged'}`,
       ...(cr?.preferences?.length ? [`Preferences:     ${cr.preferences.join('; ')}`] : []),
+      ...(((cr as unknown as Record<string, unknown> | undefined)?.email) ? [`Email:           ${(cr as unknown as Record<string, unknown>).email}`] : []),
+      ...(((cr as unknown as Record<string, unknown> | undefined)?.mc_number) ? [`MC Number:       ${(cr as unknown as Record<string, unknown>).mc_number}`] : []),
+      ...(((cr as unknown as Record<string, unknown> | undefined)?.closing_conditions as string[] | undefined)?.length ? [`Conditions:      ${((cr as unknown as Record<string, unknown>).closing_conditions as string[]).join('; ')}`] : []),
       `Next Step:       ${cr?.next_step || r.next_action}`,
       '----------------------------------------------------',
       'FULL TRANSCRIPT:',

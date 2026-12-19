@@ -102,12 +102,25 @@ export async function buildApp() {
 
   app.get('/api/health', async (_req, reply) => {
     reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const deepgramConfigured = Boolean(DEEPGRAM_API_KEY && DEEPGRAM_API_KEY.trim());
+    const groqConfigured = groqTemplate.isConfigured();
+    // ok=true means ONLY "this server process is up" (UPDATE/Start verify
+    // pid/uptime/port-owner against it). Missing API keys are a degraded
+    // WARNING, not a dead server: offline/type-in still works, so ok must
+    // not flip false and make the bats report a failed start/update.
+    // ready/warnings carry the flag truth for whoever displays it.
+    const warnings: string[] = [];
+    if (!deepgramConfigured) warnings.push('DEEPGRAM_API_KEY missing — Offline/Type-In only');
+    if (!groqConfigured) warnings.push('GROQ_API_KEY missing — template replies only');
     return {
       ok: true,
+      ready: deepgramConfigured && groqConfigured,
+      warnings,
       pid: process.pid,
       uptime_sec: Math.round(process.uptime()),
-      deepgram_configured: Boolean(DEEPGRAM_API_KEY),
-      groq_configured: groqTemplate.isConfigured(),
+      started_at_iso: new Date(Date.now() - process.uptime() * 1000).toISOString(),
+      deepgram_configured: deepgramConfigured,
+      groq_configured: groqConfigured,
       models: groqTemplate.getModelInfo(),
       privacy: 'LOCAL_ONLY',
       recent_errors: getRecentServerErrors().slice(0, 5),
@@ -232,6 +245,10 @@ export async function buildApp() {
       return { directive: session.repeatPrompt() };
     }
     if (action === 'end') {
+      // Same settle gate as WS end_call: a pending Groq enhancement must
+      // land (or be cancelled) before finalize, never after the report.
+      await session.settlePendingEnhancements(3000);
+      session.cancelPendingEnhancements();
       const report = session.finalizeReport(outcome);
       expireSession(session.sessionId);
       return { report };
@@ -617,6 +634,12 @@ export async function buildApp() {
           }
         } else if (msg.type === 'end_call') {
           if (callEnded) return;
+          // Ack BEFORE the flush/settle work: the PWA now knows a server
+          // report is pending and must not invent an offline-guess report
+          // while it waits (its timeout is longer than this settle path).
+          if (socket.readyState === 1) {
+            socket.send(JSON.stringify({ type: 'end_call_ack', session_id: session!.sessionId }));
+          }
           let reportSent = false;
           try {
             // ForceEndTurn before CloseStream so the very last spoken turn

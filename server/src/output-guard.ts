@@ -240,20 +240,37 @@ function isFaultAdmission(text: string): boolean {
 }
 
 // ------------------------------------------------------------ MC / DOT
-function claimedAuthorityNumber(text: string, label: 'mc' | 'dot'): string | null {
+function claimedAuthorityNumbers(text: string, label: 'mc' | 'dot'): string[] {
   const digitWord = Object.keys(DIGIT_WORDS).join('|');
+  // Label spellings: MC / M C / M-C / em cee, DOT / D O T.
+  const labelRe =
+    label === 'mc' ? String.raw`(?:mc|m[\s-]+c|em[\s-]+cee)` : String.raw`(?:dot|d[\s-]+o[\s-]+t)`;
+  const claims: string[] = [];
   const re = new RegExp(
-    `\\b${label}\\s*[-#]?\\s*(?:number|no\\.?)?\\s*(?:is|:)?\\s*` +
-      `([0-9][0-9\\s-]{3,}[0-9]|[0-9]{4,}|(?:(?:${digitWord})[\\s-]+){3,}(?:${digitWord}))\\b`,
-    'i'
+    String.raw`\b${labelRe}\s*[-#]?\s*(?:number|no\.?)?\s*(?:is|:)?\s*` +
+      String.raw`([0-9][0-9\s,-]{3,}[0-9]|[0-9]{4,}|(?:(?:${digitWord})[\s,-]+){3,}(?:${digitWord}))\b`,
+    'gi'
   );
-  const m = text.match(re);
-  if (!m) return null;
-  const raw = m[1].toLowerCase();
-  const digits = /[0-9]/.test(raw)
-    ? raw.replace(/[^0-9]/g, '')
-    : raw.split(/[\s-]+/).filter(Boolean).map((w) => DIGIT_WORDS[w] || '').join('');
-  return digits.length >= 4 ? digits : null;
+  for (const m of text.matchAll(re)) {
+    const raw = m[1].toLowerCase();
+    const digits = /[0-9]/.test(raw)
+      ? raw.replace(/[^0-9]/g, '')
+      : raw.split(/[\s,-]+/).filter(Boolean).map((w) => DIGIT_WORDS[w] || '').join('');
+    if (digits.length >= 4) claims.push(digits);
+  }
+  // Cardinal spelling: "MC number is one million two hundred thousand".
+  // Require a scale word and a plausible authority-number size so
+  // "MC is one hundred percent active" is not read as a claim.
+  const cardinalRe = new RegExp(
+    String.raw`\b${labelRe}\s*[-#]?\s*(?:number|no\.?)?\s*(?:is|:)?\s*` +
+      String.raw`((?:(?:${ONE_RE}|${TEN_RE}|and)[\s-]+){0,8}?(?:hundred|thousand|million)(?:[\s-]+(?:${ONE_RE}|${TEN_RE}|and|hundred|thousand|million)){0,8})\b`,
+    'gi'
+  );
+  for (const m of text.matchAll(cardinalRe)) {
+    const v = parseSpokenCardinal(m[1].toLowerCase().replace(/-/g, ' ').split(/\s+/).filter(Boolean));
+    if (v !== null && v >= 10000) claims.push(String(v));
+  }
+  return claims;
 }
 
 function isMcInvented(text: string, ctx: HardBanContext): boolean {
@@ -261,16 +278,18 @@ function isMcInvented(text: string, ctx: HardBanContext): boolean {
     ['mc', ctx.mcNumber],
     ['dot', ctx.dotNumber],
   ] as const) {
-    const claim = claimedAuthorityNumber(text, label);
-    if (claim) {
+    // EVERY claim must match the profile: one true number does not
+    // launder a second invented one in the same line.
+    for (const claim of claimedAuthorityNumbers(text, label)) {
       const profileDigits = (profileVal || '').replace(/[^0-9]/g, '');
       if (!profileDigits || claim !== profileDigits) return true;
     }
     // "Our MC is active / on file" with no verified profile number.
+    const labelRe = label === 'mc' ? String.raw`(?:mc|m[\s-]+c)` : String.raw`(?:dot|d[\s-]+o[\s-]+t)`;
     if (
       !profileVal &&
       new RegExp(
-        `\\b(?:our|my)\\s+${label}\\b[^.!?]{0,25}?\\b(?:active|on\\s+file|verified|good\\s+standing)\\b`,
+        String.raw`\b(?:our|my)\s+${labelRe}\b[^.!?]{0,25}?\b(?:active|on\s+file|verified|good\s+standing)\b`,
         'i'
       ).test(text)
     ) {
@@ -339,8 +358,15 @@ function feeAmountsIn(text: string): number[] {
     // hour") is not a fee amount.
     const tail = text.slice(m.index + m[0].length, m.index + m[0].length + 24);
     if (/^\s*(?:\/\s*hr|per\s+hour|an\s+hour)\b/i.test(tail)) continue;
-    const head = text.slice(Math.max(0, m.index - 32), m.index);
+    const head = text.slice(Math.max(0, m.index - 40), m.index);
     if (/\b(?:detention|lumper|tonu|layover)\b[^.!?]*$/i.test(head)) continue;
+    // Only amounts actually governed by fee/charge wording (or a weekly /
+    // per-truck tail) are fee amounts. A load price in the same line
+    // ("fee is $250 a week and that load pays $1,400") is not a fee lie.
+    const governed =
+      /\b(?:fee|charge)\b[^.!?]{0,30}$/i.test(head) ||
+      /^\s*(?:dollars\s*)?(?:a\s+week|per\s+week|weekly|\/\s*week|per\s+truck)\b/i.test(tail);
+    if (!governed) continue;
     let v = Number(m[1].replace(/,/g, ''));
     if (m[2]) v *= 1000;
     amounts.push(Math.round(v));
@@ -348,8 +374,28 @@ function feeAmountsIn(text: string): number[] {
   return amounts;
 }
 
-function isValidFeeAmount(v: number): boolean {
-  return v === 0 || (v > 0 && v % 250 === 0);
+/** Truck count stated in the line ("two trucks", "3 trucks"), else null. */
+function statedTruckCount(text: string): number | null {
+  // "For your three trucks, $250 per truck per week" is a per-truck
+  // amount, not a $750 total: the per-truck wording wins over fleet size.
+  if (/\b(?:per|each)\s+truck\b/i.test(text)) return 1;
+  const digit = text.match(/\b([0-9]{1,2})\s+trucks?\b/i);
+  if (digit) return Number(digit[1]);
+  const word = text.match(new RegExp(`\\b(${ONE_RE})\\s+trucks?\\b`, 'i'));
+  if (word) return ONES[word[1].toLowerCase()] ?? null;
+  if (/\b(?:a|one)\s+truck\b/i.test(text)) return 1;
+  return null;
+}
+
+function isValidFeeAmount(v: number, text: string, perTruck = false): boolean {
+  if (v === 0) return true;
+  // Per-truck amount must be exactly $250, whatever the fleet size.
+  if (perTruck) return v === 250;
+  const trucks = statedTruckCount(text);
+  // No count stated: only the flat $250 is truth. $500/$750/$1,000 a
+  // week slipped through when any multiple of 250 counted as valid.
+  if (trucks === null) return v === 250;
+  return v === 250 * trucks;
 }
 
 function isFeeLie(text: string, ctx: HardBanContext): boolean {
@@ -384,17 +430,19 @@ function isFeeLie(text: string, ctx: HardBanContext): boolean {
   // Weekly / per-truck amount, digit or spoken: "$200 weekly",
   // "two hundred dollars a week", "two hundred per truck".
   const weeklyDigit = text.match(
-    /\$?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{2,5})\s*(?:dollars\s*)?(?:a\s+week|per\s+week|weekly|\/\s*week|per\s+truck)\b/i
+    /\$?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{2,5})\s*(?:dollars\s*)?(a\s+week|per\s+week|weekly|\/\s*week|per\s+truck)\b/i
   );
   if (weeklyDigit && (carrier || /\b(?:fee|charge|dispatch|pay)\b/i.test(text))) {
-    if (!isValidFeeAmount(Number(weeklyDigit[1].replace(/,/g, '')))) return true;
+    const perTruck = /per\s+truck/i.test(weeklyDigit[2]);
+    if (!isValidFeeAmount(Number(weeklyDigit[1].replace(/,/g, '')), text, perTruck)) return true;
   }
   const weeklySpoken = text.match(
-    new RegExp(`\\b(${SPOKEN_MONEY_RE})\\s*(?:dollars\\s*)?(?:a\\s+week|per\\s+week|weekly|per\\s+truck)\\b`, 'i')
+    new RegExp(`\\b(${SPOKEN_MONEY_RE})\\s*(?:dollars\\s*)?(a\\s+week|per\\s+week|weekly|per\\s+truck)\\b`, 'i')
   );
   if (weeklySpoken && (carrier || /\b(?:fee|charge|dispatch|pay)\b/i.test(text))) {
     const v = parseSpokenMoneyPhrase(weeklySpoken[1]);
-    if (v !== null && !isValidFeeAmount(v)) return true;
+    const perTruck = /per\s+truck/i.test(weeklySpoken[2]);
+    if (v !== null && !isValidFeeAmount(v, text, perTruck)) return true;
   }
 
   // Explicit fee/charge amount: "fee is $200", carrier "charge is two
@@ -405,16 +453,16 @@ function isFeeLie(text: string, ctx: HardBanContext): boolean {
     /\b(?:dispatch\s+fee|our\s+fee|my\s+fee|fee\s+is|fee\s+of)\b/i.test(text);
   if (feeContext && /\b(?:fee|charge)\b/i.test(text)) {
     for (const v of feeAmountsIn(text)) {
-      if (!isValidFeeAmount(v)) return true;
+      if (!isValidFeeAmount(v, text)) return true;
     }
     const bareFee = text.match(/\b(?:fee|charge)\s+(?:is|of|:)\s*\$?\s*([0-9]{2,5})\b/i);
-    if (bareFee && !isValidFeeAmount(Number(bareFee[1]))) return true;
+    if (bareFee && !isValidFeeAmount(Number(bareFee[1]), text)) return true;
     const spokenFee = text.match(
       new RegExp(`\\b(?:fee|charge)\\b[^.!?]{0,20}?\\b(${SPOKEN_MONEY_RE})\\b`, 'i')
     );
     if (spokenFee) {
       const v = parseSpokenMoneyPhrase(spokenFee[1]);
-      if (v !== null && v >= 50 && !isValidFeeAmount(v)) return true;
+      if (v !== null && v >= 50 && !isValidFeeAmount(v, text)) return true;
     }
   }
   return false;

@@ -121,6 +121,7 @@ export class DeepgramStreamClient {
   private activeTurnInFlight = false;
   private forceEndWaiters: Array<() => void> = [];
   private extraKeyterms: string[] = [];
+  private hasOpenedOnce = false;
   private lastAudioSentAt = 0;
 
   constructor(
@@ -297,6 +298,14 @@ export class DeepgramStreamClient {
           this.countdownTimer = null;
         }
         // Flush only fresh buffered audio; drop anything older than 3s.
+        // WebM on a REconnect: buffered chunks are headerless continuation
+        // of the dead stream — a new DG stream cannot decode them. Drop
+        // them; the PWA restarts its recorder for a fresh EBML header.
+        // (First open keeps them: the first chunk carries the header.)
+        if (this.encoding === 'webm' && this.hasOpenedOnce) {
+          this.pendingAudio = [];
+        }
+        this.hasOpenedOnce = true;
         const flushNow = Date.now();
         this.pendingAudio = this.pendingAudio.filter((e) => flushNow - e.at <= STALE_AUDIO_MS);
         while (this.pendingAudio.length > 0 && socket.readyState === WebSocket.OPEN) {
@@ -697,6 +706,9 @@ export class DeepgramStreamClient {
 
   close(): void {
     this.closed = true;
+    // Capture BEFORE resetTurnState clears it, or the ForceEndTurn below
+    // is dead code and the last spoken turn never flushes on close.
+    const turnWasInFlight = this.activeTurnInFlight;
     this.resetTurnState();
     this.clearConnectTimer();
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
@@ -711,7 +723,7 @@ export class DeepgramStreamClient {
     if (!socket) return;
     if (socket.readyState === WebSocket.OPEN) {
       try {
-        if (this.activeEngine === 'flux' && this.activeTurnInFlight) {
+        if (this.activeEngine === 'flux' && turnWasInFlight) {
           socket.send(JSON.stringify({ type: 'ForceEndTurn' }));
         }
         socket.send(JSON.stringify({ type: 'CloseStream' }));

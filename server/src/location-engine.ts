@@ -74,7 +74,12 @@ export class LocationEngine {
   }
 
   private extractStateRightAfterMatch(normText: string, matchEndIndex: number): string | null {
-    const tail = normText.slice(matchEndIndex, matchEndIndex + 30);
+    // A shorter alias can end before a "City" suffix ("salt lake" in
+    // "Salt Lake City, NV"): look past the suffix so the explicit state
+    // is still seen and the wrong-state market is not substituted.
+    const tail = normText
+      .slice(matchEndIndex, matchEndIndex + 40)
+      .replace(/^\s+city(?=\s*,|\s+[a-z]{2}\b|\s*$)/, '');
     const m = tail.match(/^\s*,?\s*([a-z]{2,15}(?:\s+[a-z]{2,15})?)\b/i);
     if (!m) return null;
     const raw = m[1].toLowerCase().trim();
@@ -138,16 +143,30 @@ export class LocationEngine {
   private findGenericCityStateMatches(text: string): Array<{ market: MarketEntry; index: number }> {
     const stateNames = Object.keys(STATE_NAME_TO_CODE).join('|');
     const stateCodes = Object.keys(this.data.state_timezones).join('|');
+    // Up to THREE city words: "Salt Lake City, UT" must not truncate to
+    // "Lake City, UT" when no known-market alias covers it. Each token
+    // excludes non-city words, or "Picking up in Kansas City, Kansas"
+    // greedily eats "Picking up in" + state "Kansas" and leaves "City".
+    const nonCity = [...NON_CITY_WORDS].join('|');
+    const cityWord = `(?!(?:${nonCity})\\b)[A-Za-z]{2,18}`;
     const re = new RegExp(
-      `\\b([A-Za-z]{3,18}(?:\\s+[A-Za-z]{3,15})?)\\s*,?\\s+(${stateNames}|${stateCodes})\\b`,
+      `\\b(${cityWord}(?:\\s+${cityWord}){0,2})\\s*,?\\s+(${stateNames}|${stateCodes})\\b`,
       'gi'
     );
     const out: Array<{ market: MarketEntry; index: number }> = [];
 
     for (const m of text.matchAll(re)) {
-      const tokens = m[1].trim().split(/\s+/);
-      if (tokens.some((w) => NON_CITY_WORDS.has(w.toLowerCase()))) continue;
-      const rawCityWords = tokens;
+      const allTokens = m[1].trim().split(/\s+/);
+      // Strip leading non-city words instead of rejecting the whole match
+      // ("pickup Abilene, TX" / "going to Salt Lake City, UT"): keep the
+      // longest suffix with no non-city word inside it.
+      let startIdx = 0;
+      for (let i = 0; i < allTokens.length; i += 1) {
+        if (NON_CITY_WORDS.has(allTokens[i].toLowerCase())) startIdx = i + 1;
+      }
+      const rawCityWords = allTokens.slice(startIdx);
+      if (rawCityWords.length === 0) continue;
+      if (rawCityWords.some((w) => w.length < 3 && !/^(st|ft|mt)$/i.test(w))) continue;
 
       const city = rawCityWords
         .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
@@ -168,8 +187,9 @@ export class LocationEngine {
 
       const iana = this.getTimezoneForState(stateCode);
       const tzLabel = TZ_IANA_TO_LABEL[iana] || 'CT';
+      const cityOffset = m[0].toLowerCase().indexOf(rawCityWords[0].toLowerCase());
       out.push({
-        index: m.index ?? 0,
+        index: (m.index ?? 0) + Math.max(0, cityOffset),
         market: {
           id: `custom_${city.toLowerCase().replace(/\s+/g, '_')}_${stateCode.toLowerCase()}`,
           city,
