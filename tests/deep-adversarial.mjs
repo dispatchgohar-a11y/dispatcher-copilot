@@ -890,6 +890,49 @@ for (const [nm, fleetTurns] of [
   eq('t30-' + nm, 'home base', r.carrier_report?.home_base, 'Lubbock, TX');
 });
 
+
+// Test31: intro lost entirely (first turn never captured) + "Be honest
+// with me" must never become the owner name; equipment-named company
+// "Pruitt Hotshot and Flatbed" + Fort Smith home base when intro IS heard;
+// header label 2x hotshot + 3x flatbed + 1x step deck intact and split.
+for (const [nm, turns, wantName, wantCo, wantHome] of [
+  ['intro-heard', [
+    "Yeah, this is Gus Pruitt here. Pruitt Hotshot and Flatbed out of Fort Smith, Arkansas. Who am I speaking with, and is this another sales call?",
+    "Hold on. Let me shut this shop door. We run six trucks total, two hotshots, three flatbeds, and one step deck. Correction. One hotshot is down till Monday, so five trucks rolling right now.",
+  ], 'Gus Pruitt', 'Pruitt Hotshot and Flatbed', 'Fort Smith, AR'],
+  ['intro-lost', [
+    "Hold on. Let me shut this shop door. We run six trucks total, two hotshots, three flatbeds, and one step deck. Correction. One hotshot is down till Monday, so five trucks rolling right now.",
+  ], null, null, null],
+  ['intro-lost-split', [
+    "We run six trucks total, two hotshots,",
+    "three flatbeds, and one step deck. Correction.",
+    "One hotshot is down till Monday, so five trucks rolling right now.",
+  ], null, null, null],
+]) await run('t31-' + nm, 'CARRIER_SALES', [
+  ...turns,
+  "My guys like Arkansas, Oklahoma, Missouri, and Tennessee, no northeast, no California, no Chicago either, and home most weekends.",
+  "So what do you charge? Just a number, no sales speech?",
+  "You do not sound like you are in Arkansas. Be honest with me. Are you in the United States or overseas?",
+  "You know what? Take me off your list. I get ten of these calls a day, and I am sick of them.",
+  "No. Wait. Sorry. That came out wrong. Long week. Plain and simple. How does the free first load work?",
+  "Send me the details in writing first. What is your email?",
+  "Alright. Let me think on it tonight. Call me back tomorrow after eight AM central, not before. Do not book anything for me yet.",
+  "Thanks for calling. Bye for now.",
+], (r, says) => {
+  eq('t31-' + nm, 'outcome CALLBACK', r.outcome, 'CALLBACK');
+  eq('t31-' + nm, 'trucks 6', r.carrier_report?.trucks, 6);
+  has('t31-' + nm, 'equipment label', r.carrier_report?.equipment_label, '2x hotshot + 3x flatbed + 1x step deck');
+  check('t31-' + nm, 'never Be Honest name', !/be honest/i.test(r.broker_name || '') && !/be honest/i.test(r.carrier_report?.owner_name || ''), `${r.broker_name}/${r.carrier_report?.owner_name}`);
+  if (wantName) {
+    has('t31-' + nm, 'owner', r.carrier_report?.owner_name, wantName);
+    has('t31-' + nm, 'company', r.carrier_report?.carrier_name, wantCo);
+    eq('t31-' + nm, 'home base', r.carrier_report?.home_base, wantHome);
+  } else {
+    check('t31-' + nm, 'identity recovery asked', says.some(x => /Who am I speaking with, and where are you based/.test(x)), JSON.stringify(says));
+    check('t31-' + nm, 'no invented home base', !r.carrier_report?.home_base, r.carrier_report?.home_base);
+  }
+});
+
 // ===== Scope E: Groq sanitizer / floor guard (fake-Groq lines) =====
 // A banned AI line must never reach SAY THIS, however it is spelled.
 {

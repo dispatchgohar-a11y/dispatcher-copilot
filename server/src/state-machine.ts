@@ -151,6 +151,7 @@ export class CallSessionEngine {
   private finalizedKey = '';
   private carrierEquipmentList: Array<{ equipment: string; count: number | null }> = [];
   private carrierTrucksExplicit = false;
+  private carrierIdentityAsked = false;
 
   private readonly locationEngine: LocationEngine;
   private readonly rateEngine: RateEngine;
@@ -568,7 +569,7 @@ export class CallSessionEngine {
 
   private isPlausiblePersonName(name?: string): boolean {
     if (!name) return false;
-    return !/\b(?:false alarm|mechanic|checked|load|truck|reefer|driver|broker|carrier|shipper|receiver)\b/i.test(name);
+    return !/\b(?:false alarm|mechanic|checked|load|truck|reefer|driver|broker|carrier|shipper|receiver|be honest|honest)\b/i.test(name);
   }
 
   /** Accessorial terms below the standard floor are a downgrade to push
@@ -3894,6 +3895,18 @@ export class CallSessionEngine {
 
         // Routine carrier intro / fleet / home base statements belong on <20ms FAST_PATH (80/20 rule)
         if ((ex.carrier_trucks_count || ex.carrier_home_base || ex.broker_name) && !/\?/.test(clean)) {
+          // Intro turn lost (Test 31: first turn never captured, so name/
+          // company/home base all blank) — recover by asking once instead
+          // of leaving the report blank.
+          if (!this.carrierIdentityAsked && !this.facts.carrier_lead_name && !this.facts.carrier_home_base) {
+            this.carrierIdentityAsked = true;
+            return done(
+              'Got it, thank you. Who am I speaking with, and where are you based?',
+              'Carrier ka intro miss ho gaya — naam aur home base ek dafa poochh lo',
+              'CARRIER: DISCOVERY',
+              'FAST_PATH'
+            );
+          }
           return done(
             'Got it — what lanes and weekly gross are you targeting for your trucks right now?',
             'Carrier intro aur equipment note ho gaya — ab uske lanes aur weekly target poochho',

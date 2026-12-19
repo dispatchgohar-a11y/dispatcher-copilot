@@ -57,7 +57,7 @@ export function buildReadableText(r: CallReport): string {
       '----------------------------------------------------',
       `Carrier / Owner: ${cr?.carrier_name || cr?.owner_name || r.broker_name || '(blank)'}${cr?.owner_name && cr?.carrier_name && cr.owner_name !== cr.carrier_name ? ` (Owner: ${cr.owner_name})` : ''}`,
       `Trucks:          ${cr?.trucks ?? 'Not specified'}`,
-      `Equipment:       ${(cr?.equipment || r.equipment).replace('_', ' ').toUpperCase()}`,
+      `Equipment:       ${(cr?.equipment_label || (cr?.equipment || r.equipment).replace(/_/g, ' ')).toUpperCase()}`,
       `Home Base:       ${cr?.home_base || 'Not specified'}`,
       `Fee Discussed:   ${cr?.fee_discussed || 'First load free; $250/truck/week (Monday advance, $0 if 0 loads booked)'}`,
       `Objections:      ${cr?.objections?.length ? cr.objections.join(', ') : 'None logged'}`,

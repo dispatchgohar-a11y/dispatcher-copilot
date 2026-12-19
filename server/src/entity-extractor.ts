@@ -239,7 +239,11 @@ function isValidCompany(raw: string): boolean {
   // Transport", "Dry Van Express"); without a company suffix they are an
   // equipment mention, not a company.
   const hasCoSuffix = /\b(?:logistics|freight|transport(?:ation)?|trucking|hauling|haul|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services)\b/i.test(clean);
-  if (!hasCoSuffix && /\b(?:load|reefer|referral|flatbed|dry van|miles|pounds|picking up)\b/i.test(clean)) return false;
+  // Equipment-named carrier with no suffix: "Pruitt Hotshot and Flatbed"
+  // (Test 31) is a company; a counted fleet phrase ("three flatbeds")
+  // never is.
+  const equipNamedCo = /^(?!(?:one|two|three|four|five|six|seven|eight|nine|ten|a|an|the|my|our|we|i)\b)[a-z][a-z'-]+\s+(?:hotshot|flatbed|reefer|step deck|dry van|conestoga)(?:\s+and\s+(?:hotshot|flatbed|reefer|step deck|dry van|conestoga))?$/.test(clean);
+  if (!hasCoSuffix && !equipNamedCo && /\b(?:load|reefer|referral|flatbed|dry van|step deck|hotshot|conestoga|miles|pounds|picking up)\b/i.test(clean)) return false;
   if (/\b(?:load|referral|miles|pounds|picking up)\b/i.test(clean)) return false;
   // Temperature instructions are never a company ("minus ten degrees").
   if (/\b(?:minus|plus|degrees?|fahrenheit|celsius|temperature)\b/i.test(clean)) return false;
@@ -1503,7 +1507,7 @@ export class EntityExtractor {
       // Company-name spans: equipment inside one is a name, not a fleet.
       const companySpans: Array<[number, number]> = [];
       for (const cm of text.matchAll(
-        /\b(?:[A-Z][A-Za-z0-9&'-]+\s+){0,3}(?:[Ll]ogistics|[Ff]reight|[Tt]ransport(?:ation)?|[Tt]rucking|[Hh]auling|[Hh]eavy\s+[Hh]aul|[Hh]aul|[Bb]rokerage|[Ss]olutions|[Ee]xpress|[Cc]arriers?|[Ll]ines|[Ss]hipping|[Gg]roup|[Pp]artners|[Ss]upply|[Ss]ervices)\b/g
+        /\b(?:[A-Z][A-Za-z0-9&'-]+\s+){0,3}(?:[Ll]ogistics|[Ff]reight|[Tt]ransport(?:ation)?|[Tt]rucking|[Hh]auling|[Hh]eavy\s+[Hh]aul|[Hh]aul|[Bb]rokerage|[Ss]olutions|[Ee]xpress|[Cc]arriers?|[Ll]ines|[Ss]hipping|[Gg]roup|[Pp]artners|[Ss]upply|[Ss]ervices|(?:[Hh]otshot|[Ff]latbed|[Rr]eefer|[Ss]tep\s+[Dd]eck|[Dd]ry\s+[Vv]an|[Cc]onestoga)(?:\s+and\s+(?:[Hh]otshot|[Ff]latbed|[Rr]eefer|[Ss]tep\s+[Dd]eck|[Dd]ry\s+[Vv]an|[Cc]onestoga))?(?=\s+(?:out\s+of|based\s+in)\b))\b/g
       )) {
         companySpans.push([cm.index ?? 0, (cm.index ?? 0) + cm[0].length]);
       }
@@ -1637,6 +1641,8 @@ export class EntityExtractor {
       'correction','not','it', 'keep', 'keeping', 'set', 'setting', 'run', 'running', 'hold', 'holding',
       'make', 'making', 'put', 'leave', 'leaving', 'minus', 'plus', 'degree', 'degrees',
       'send','sending','call','calling','think','thinking','details','detail','tonight','tomorrow','actually','wait','sorry','plain','simple','hear','listen',
+      // Imperative adjective phrases are never a name: "Be honest with me" (Test 31).
+      'be','honest','straight','careful','serious','patient','quiet','calm','me','us','him','her','them','you','my','your',
     ]);
     const titleName = (raw: string): string | null => {
       const words = raw.trim().replace(/,/g, ' ').split(/\s+/).filter(Boolean);
@@ -1811,8 +1817,12 @@ export class EntityExtractor {
       );
       for (const nameHereWith of text.matchAll(nameHereWithRe)) {
         if (!nameCompatible(nameHereWith[1])) continue;
+        // "Be honest with me" is an imperative, not an intro: when the
+        // company side is invalid (pronoun/fragment), the name side is
+        // not a person either — skip the whole candidate (Test 31).
+        if (!isValidCompany(nameHereWith[2])) continue;
         mergeName(nameHereWith[1]);
-        if (!out.broker_company && isValidCompany(nameHereWith[2])) {
+        if (!out.broker_company) {
           out.broker_company = nameHereWith[2].trim().replace(/[,.]$/, '');
         }
         break; // intro locked; later fragments never overwrite it
@@ -1846,9 +1856,9 @@ export class EntityExtractor {
     // "<Name> here. <Company> heavy haul out of <City>." — company as its
     // own sentence after the intro, suffix may be lowercase STT.
     if (!out.broker_company && out.broker_name) {
-      const coSentence = text.match(/(?:^|[.!?]\s+)([A-Za-z0-9&]+(?:\s+[A-Za-z0-9&]+){0,3}?\s+(?:heavy\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services))\s+(?:out\s+of|based\s+in)\b/i);
+      const coSentence = text.match(/(?:^|[.!?]\s+)([A-Za-z0-9&]+(?:\s+[A-Za-z0-9&]+){0,3}?\s+(?:heavy\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga)(?:\s+and\s+(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga))?))\s+(?:out\s+of|based\s+in)\b/i);
       if (coSentence && !/\b(?:with|from|at|this is)\b/i.test(coSentence[1]) && isValidCompany(coSentence[1])) {
-        out.broker_company = coSentence[1].trim().replace(/\b\w/g, (c) => c.toUpperCase());
+        out.broker_company = coSentence[1].trim().split(' ').map((w, i) => (i > 0 && /^and$/i.test(w) ? 'and' : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())).join(' ');
       }
     }
     if (!out.broker_company) {
@@ -1877,14 +1887,14 @@ export class EntityExtractor {
     // the company even without with/from/at.
     if (!out.broker_company) {
       for (const bareCo of text.matchAll(
-        /(?:^|[.!?]\s+|,\s*)(?![Ww]ith\b|[Ff]rom\b)([A-Z][A-Za-z0-9&'-]+(?:\s+(?![Ww]ith\b|[Ff]rom\b|[Aa]t\b)[A-Za-z0-9&'-]+){0,3}?\s+(?:heavy\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services))(?=\s*(?:[.,!?]|$|\bout\s+of\b|\bbased\b))/gi
+        /(?:^|[.!?]\s+|,\s*)(?![Ww]ith\b|[Ff]rom\b)([A-Z][A-Za-z0-9&'-]+(?:\s+(?![Ww]ith\b|[Ff]rom\b|[Aa]t\b)[A-Za-z0-9&'-]+){0,3}?\s+(?:heavy\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga)(?:\s+and\s+(?:hotshot|flatbed|reefer|step\s+deck|dry\s+van|conestoga))?))(?=\s*(?:[.,!?]|$|\bout\s+of\b|\bbased\b))/gi
       )) {
         const cand = bareCo[1].trim();
         if (!isValidCompany(cand)) continue;
-        if (/^(?:this|that|the|we|i|my|our)\b/i.test(cand)) continue;
+        if (/^(?:this|that|the|we|i|my|our|and|one|two|three|four|five|six)\b/i.test(cand)) continue;
         out.broker_company = cand
           .split(' ')
-          .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+          .map((w, i) => (i > 0 && /^and$/i.test(w) ? 'and' : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()))
           .join(' ');
         break;
       }
