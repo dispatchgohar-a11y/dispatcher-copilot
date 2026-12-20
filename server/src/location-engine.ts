@@ -57,13 +57,51 @@ const NON_CITY_WORDS = new Set([
   'help', 'please', 'thank', 'thanks', 'soon', 'later', 'set', 'up', 'with', 'or',
   'you', 'your', 'our', 'my', 'we', 'they', 'yes', 'yeah', 'ok', 'okay', 'alright',
   'fine', 'good', 'great', 'best', 'max', 'only', 'just', 'also', 'then', 'here', 'there',
+  // Equipment / problem speech is never part of a city name: "reefer
+  // Tucson, AZ", "tow near Amarillo, TX", "alarm near Flagstaff, AZ" and
+  // "broke down near Amarillo, TX" must resolve to the real city only,
+  // never "Reefer Tucson" / "Tow Near Amarillo" / "Down Near Amarillo".
+  'reefer', 'flatbed', 'dry', 'van', 'near', 'tow', 'alarm', 'down', 'broke',
+  'broken', 'stuck', 'waiting', 'safe', 'shoulder', 'rejected', 'rejection',
+  'seal', 'mismatch', 'ghosting', 'tracking', 'stopped', 'temperature',
+  'rising', 'climbing', 'hours', 'late', 'delay', 'closed', 'cancelled',
+  'canceled', 'stop', 'stops', 'extra', 'final', 'first', 'second', 'third',
 ]);
 
 export class LocationEngine {
   private sortedAliases: Array<{ alias: string; market: MarketEntry }> = [];
 
   constructor(private readonly data: LocationsData) {
-    for (const m of data.markets) {
+    // Tucson is its OWN market, never a Phoenix alias: Phoenix -> Tucson
+    // is a real 110-mile lane, and aliasing Tucson into Phoenix collapsed
+    // both ends into one market (lane became Phoenix -> Phoenix or
+    // Unknown -> Phoenix). Older data files on the laptop still carry
+    // the alias, so strip it here and synthesize Tucson if absent —
+    // UPDATE never overwrites the user's data folder.
+    const markets = data.markets.map((m) =>
+      m.city.toLowerCase() === 'tucson'
+        ? m
+        : { ...m, aliases: m.aliases.filter((a) => a.toLowerCase() !== 'tucson') }
+    );
+    if (!markets.some((m) => m.city.toLowerCase() === 'tucson' && m.state === 'AZ')) {
+      markets.push({
+        id: 'tuc_az',
+        city: 'Tucson',
+        state: 'AZ',
+        tz: 'America/Phoenix',
+        tz_label: 'MT',
+        aliases: ['tucson'],
+        lat: 32.22,
+        lon: -110.97,
+        reload_score: 40,
+        tier: 'NEUTRAL',
+        market_color: 'AMBER',
+        avg_exit_deadhead_miles: 110,
+        expected_reload_rev: 700,
+        reason_ur: 'Tucson alag market hai, Phoenix se 110 mile — reload aksar Phoenix ki taraf',
+      });
+    }
+    for (const m of markets) {
       for (const a of m.aliases) {
         this.sortedAliases.push({ alias: a.toLowerCase(), market: m });
       }

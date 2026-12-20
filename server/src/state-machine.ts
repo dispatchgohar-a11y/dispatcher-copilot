@@ -135,6 +135,11 @@ export class CallSessionEngine {
   private falseAlarmResolved = false;
   private problemResolvedExplicit = false;
   private carrierOptedOut = false;
+  /** Broker said opt-out, then explicitly reversed it ("never mind,
+   *  keep calling me"). The call is warm again — outcome is CALLBACK,
+   *  never WALKED_AWAY — until a later hard opt-out/rejection. */
+  private optOutReversed = false;
+  private optOutReversedThisTurn = false;
   private carrierNoEmail = false;
   private carrierNoCall = false;
   private fleetCorrectionApplied = false;
@@ -158,6 +163,15 @@ export class CallSessionEngine {
   private brokerLateCallback = '';
   private sayRepeatCount = 0;
   private carrierIdentityAsked = false;
+  private initialCallMode: CallMode = 'BROKER';
+  private hardRequirements: string[] = [];
+  private midpointAgreedThisTurn = false;
+  private readbackTrapNote = '';
+  private carrierChannel = '';
+  private carrierNotFitReason = '';
+  private carrierNoAnswerReason = '';
+  private lastProblemKey = '';
+  private problemRepeatCount = 0;
 
   private readonly locationEngine: LocationEngine;
   private readonly rateEngine: RateEngine;
@@ -172,6 +186,7 @@ export class CallSessionEngine {
   ) {
     this.sessionId = sessionId || `call-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     this.startedAt = nowOverride || new Date();
+    this.initialCallMode = callMode;
     this.locationEngine = new LocationEngine(store.getLocations());
     this.rateEngine = new RateEngine(store.getRateConfig());
     this.extractor = new EntityExtractor(this.locationEngine);
@@ -315,12 +330,16 @@ export class CallSessionEngine {
     if (/\b(?:deal|booked|agreed|confirmed) at\s*$/i.test(s)) return 'none';
     if (/\b(?:i\s+(?:just\s+)?sent|sent|emailed)\b[^.!?]{0,40}\brate\s*con(?:firmation)?\b|\brate\s*con(?:firmation)?\s+(?:is\s+)?(?:sent|in\s+your\s+(?:email|inbox))\b/i.test(s)) return 'explicit';
     const dealWords = /\b(?:deal|book|booked|agreed|agree|confirmed|accept|you got it|let'?s do it|go with|rate con)\b/i.test(s);
+    // Split conditional: deal last turn, condition clause this turn
+    // ("Unless the shipper cancels...") — conditional, never booked.
+    if ((this.explicitAcceptance || this.conditionalAcceptance) &&
+        /\b(?:unless|awaiting|pending|soft book|firm it up later|po number first|not real until)\b/i.test(s)) return 'conditional';
     // Conditional commitment: any approval/check/paperwork/driver/
     // customer condition attached to the deal, before or after it,
     // including a dangling split-turn "booked at $2,700 if".
     const conditional =
       dealWords &&
-      (/\b(?:subject to|pending|assuming|provided(?: that)?|depending on|as long as|maybe|probably|tentative(?:ly)?|might|let me check|need to check|check first|confirm with|approval|approves|approved by|still need)\b/i.test(s) ||
+      (/\b(?:subject to|pending|assuming|provided(?: that)?|depending on|as long as|maybe|probably|tentative(?:ly)?|might|let me check|need to check|check first|confirm with|approval|approves|approved by|still need|unless|soft book|awaiting|firm it up later|po number first|not real until|after (?:the )?(?:shipper|customer|boss) (?:confirms|approves|says yes)|once (?:the )?(?:shipper|customer|boss) (?:confirms|approves))\b/i.test(s) ||
         /\bif\b[^.!?]*[.!?]?\s*$/i.test(s) ||
         /\b(?:when|once)\s+(?:my|the|your|it|that|paperwork|dispatch|boss|customer|driver)\b/i.test(s) ||
         /\b(?:deal|booked|book it|agreed|confirmed)\b[^.!?]{0,40}\bif\s*$/i.test(s));
@@ -420,13 +439,16 @@ export class CallSessionEngine {
     // warm callback. Broker load rejection stays a negotiation signal.
     if ((this.facts.call_mode === 'CARRIER_SALES' || this.sawCarrierSalesSignal) &&
         /\b(?:i'?m\s+|we'?re\s+|i\s+am\s+)?not\s+interested\b/i.test(text) &&
-        !/\bnot\s+interested\s+in\s+(?:percentage|percent|paying|a\s+contract)\b/i.test(text)) return true;
+        !/\bnot\s+interested\s+in\s+(?:percentage|percent|paying|a\s+contract)\b/i.test(text) &&
+        // Soft deferral ("not interested right now, busy this month") is
+        // a warm callback, never a permanent opt-out.
+        !/\bnot\s+interested\s+(?:right\s+now|at\s+the\s+moment|this\s+(?:month|week)|today)\b|\bbusy\s+this\s+(?:month|week)\b/i.test(text)) return true;
     return false;
   }
 
   private isCoveredText(text: string): boolean {
     return this.isCancelLoadText(text) ||
-      /\b(?:load is covered|covered now|already covered|covered it|another carrier (?:took|got) it|gave it to another|booked (?:it )?with another carrier)\b/i.test(text);
+      /\b(?:load is covered|covered now|already covered|covered it|another carrier (?:took|got) it|gave it to another|booked (?:it )?with another carrier|customer pulled the load|shipper pulled the load|pulled the load|no longer need (?:a |the )?truck|don'?t need (?:a |the )?truck anymore|do not need (?:a |the )?truck anymore|load is off the board|took it off the board)\b/i.test(text);
   }
 
   private isFalseAlarmText(text: string): boolean {
@@ -588,7 +610,7 @@ export class CallSessionEngine {
 
   private isPlausiblePersonName(name?: string): boolean {
     if (!name) return false;
-    return !/\b(?:false alarm|mechanic|checked|load|truck|reefer|driver|broker|carrier|shipper|receiver|be honest|honest)\b/i.test(name);
+    return !/\b(?:false alarm|mechanic|checked|load|truck|reefer|driver|broker|carrier|shipper|receiver|be honest|honest|tire|fine|seal|mismatch|near|down|rim)\b/i.test(name);
   }
 
   /** Accessorial terms below the standard floor are a downgrade to push
@@ -693,6 +715,8 @@ export class CallSessionEngine {
     if (!this.facts.loaded_miles) reasons.push('MILES_MISSING');
     if (!this.facts.agreed_rate_total && !this.facts.broker_offer_total) reasons.push('RATE_MISSING');
     if (this.spokenEquipment && this.facts.equipment !== this.spokenEquipment) reasons.push('EQUIPMENT_MISMATCH');
+    if (this.hardRequirements.length > 0) reasons.push(`HARD_REQUIREMENT:${this.hardRequirements.join(', ')}`);
+    if (this.isAuthorizedBonaFideAgent(profile) && profile.equipment && this.spokenEquipment && profile.equipment !== this.spokenEquipment) reasons.push('EQUIPMENT_MISMATCH_PROFILE');
     if (this.isPlaceholderEmail(profile.dispatch_email)) reasons.push('PLACEHOLDER_EMAIL');
     if (this.facts.accessorial_downgrade_flag) reasons.push('ACCESSORIAL_DOWNGRADE');
     const hard = this.hardRefuseReasonsNow(profile);
@@ -845,7 +869,7 @@ export class CallSessionEngine {
     // header as single-enum FLATBED. Only an explicit fleet restatement
     // (only/down-to/sold/not-count, or correction immediately followed by
     // a counted equipment phrase) replaces the fleet outright.
-    const isFleetCorrection = !isAvailabilityNote && (
+    const isFleetCorrection = !isAvailabilityNote && !/\bthey are\s+(?:reefers?|dry vans?|flatbeds?)\b[^.!?]{0,30}?\bnot\s+(?:reefers?|dry vans?|flatbeds?)\b/i.test(turnText) && (
       /\b(?:actually only|only (?:one|two|three|four|five|\d+)|not (?:one|two|three|four|five|\d+)\s+(?:reefers?|dry vans?|flatbeds?|conestogas?|step decks?|trucks?)|sold the rest|down to (?:one|two|three|\d+))\b/i.test(turnText) ||
       /\bcorrection\b[^.!?\n]{0,24}\b(?:one|two|three|four|five|\d+)\s+(?:reefers?|dry vans?|flatbeds?|conestogas?|step decks?|trucks?)\b/i.test(turnText) ||
       // Broker load-equipment change: "not a reefer, it's a dry van",
@@ -906,7 +930,7 @@ export class CallSessionEngine {
       const totalTrucks = this.carrierEquipmentList.reduce((a, e) => a + (e.count || 0), 0);
       if (this.facts.call_mode === 'CARRIER_SALES' && !this.carrierTrucksExplicit && (isFleetCorrection ? totalTrucks > 0 : totalTrucks > (this.facts.carrier_trucks_count || 0))) this.facts.carrier_trucks_count = totalTrucks;
       const firstRaw = this.carrierEquipmentList[0].equipment;
-      const first = ['step_deck','conestoga','hotshot','curtain_side','rgn','lowboy','car_hauler'].includes(firstRaw)
+      const first = ['step_deck','conestoga','hotshot','curtain_side','rgn','lowboy','car_hauler','stretch_flatbed','double_drop'].includes(firstRaw)
         ? 'flatbed'
         : firstRaw;
       if (first === 'dry_van' || first === 'reefer' || first === 'flatbed') {
@@ -1104,7 +1128,8 @@ export class CallSessionEngine {
   }
 
   private extractWithWindow(text: string): { ex: ExtractedEntities; evalText: string } {
-    const bridged = this.trailingClause ? `${this.trailingClause} ${text}`.trim() : text;
+    const bridged = (this.trailingClause ? `${this.trailingClause} ${text}`.trim() : text)
+      .replace(/\$(\d{1,3}),\s+(\d{3})\b/g, '$$$1,$2');
     const ex = this.extractor.extract(text);
     if (!this.trailingClause) {
       return { ex, evalText: text };
@@ -1162,6 +1187,19 @@ export class CallSessionEngine {
     if (!ex.carrier_home_base && exWin.carrier_home_base) ex.carrier_home_base = exWin.carrier_home_base;
     if (!ex.loaded_miles && exWin.loaded_miles && /\b(?:miles?|to|from|pickup|delivery)\s*$/i.test(this.trailingClause)) {
       ex.loaded_miles = exWin.loaded_miles;
+    }
+    // Split spoken miles: "nine" / "hundred miles" -> 900, not 100.
+    if (exWin.loaded_miles && ex.loaded_miles && exWin.loaded_miles > ex.loaded_miles &&
+        /\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*$/i.test(this.trailingClause.trim()) &&
+        /^\s*hundred\b/i.test(text)) {
+      ex.loaded_miles = exWin.loaded_miles;
+    }
+    // Split spoken/digit rate: "twenty" / "seven hundred dollars",
+    // "$2," / "700 all in" -> window total wins over fragment total.
+    if (exWin.total_rate && ex.total_rate && exWin.total_rate > ex.total_rate &&
+        (/\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|one|two|three|four|five|six|seven|eight|nine)\s*$/i.test(this.trailingClause.trim()) ||
+         /\$\d{1,3},\s*$/.test(this.trailingClause.trim()))) {
+      ex.total_rate = exWin.total_rate;
     }
     if (!ex.weight_lbs && exWin.weight_lbs) ex.weight_lbs = exWin.weight_lbs;
     if (ex.deadhead_miles === undefined && exWin.deadhead_miles !== undefined) ex.deadhead_miles = exWin.deadhead_miles;
@@ -1871,6 +1909,20 @@ export class CallSessionEngine {
       }
     }
 
+    // Negotiated deal SAY confirms, never walk-away/verify.
+    if (this.facts.call_mode === 'BROKER' && (this.explicitAcceptance || (this.facts.broker_offer_total !== null && this.facts.initial_offer_total !== null && this.facts.broker_offer_total > this.facts.initial_offer_total && this.facts.counters_made >= 1)) && (this.facts.agreed_rate_total || this.facts.broker_offer_total) &&
+        /\b(?:can'?t cover|call us back if more budget|walk away|just to verify the number)\b/i.test(outSay)) {
+      const profile = this.store.getActiveProfile();
+      const gate = this.bookingGate(profile);
+      const agreed = (this.facts.agreed_rate_total || this.facts.broker_offer_total)!;
+      const weatherPrefix = /dry and clear here/i.test(outSay) ? "It's dry and clear here, thanks! " : '';
+      outSay = weatherPrefix + (gate.ok
+        ? `Confirmed at $${agreed.toLocaleString()} all-in. Please send the rate confirmation and I will sign it right back.`
+        : `Understood at $${agreed.toLocaleString()} all-in — let me confirm this with my carrier in sixty seconds before locking the load.`);
+      outWhy = 'Negotiated deal confirm karo — walk-away/verify line nahi';
+      outBadge = `CONFIRM — $${agreed.toLocaleString()}`;
+    }
+
     // Gate 4E: Hard Bans Code Enforcer (Section F + Condition #4 & #6)
     // 1) Never leak screen-only CHUP RAHO banner into say_this or TTS
     outSay = outSay.replace(/CHUP RAHO[^\n.!?]*/gi, '').trim();
@@ -1957,6 +2009,9 @@ export class CallSessionEngine {
         profForEmailGuard.insurance_auto_liability,
         profForEmailGuard.insurance_cargo
       ),
+      driverPhone: (profForEmailGuard as unknown as Record<string, unknown>).driver_phone as string || '',
+      brokerNotified: this.facts.broker_notified,
+      allowFeeAmount: this.paperworkTopic === 'FEE_COLLECTION_LADDER' || /^BILLING:/i.test(outBadge),
     });
     if (hardBan === 'HOS_PUSH') {
       outSay = 'Safety and DOT hours always come first — park legally and send your exact location.';
@@ -1984,6 +2039,29 @@ export class CallSessionEngine {
     } else if (hardBan === 'INSURANCE_INVENTED') {
       outSay = "I'll verify our exact insurance limits with my carrier in sixty seconds.";
       outBadge = 'INSURANCE CHECK (STALL)';
+    } else if (hardBan === 'UNSAFE_INSTRUCTION') {
+      outSay = 'Safety first — park safely off the road, keep the trailer doors closed and seal intact, and send the exact location and photos.';
+      outBadge = 'SAFETY FIRST';
+    } else if (hardBan === 'GUARANTEE_PROMISE') {
+      outSay = this.facts.call_mode === 'CARRIER_SALES'
+        ? 'I cannot guarantee loads or delivery times, but I will do my best all week and zero loads booked means zero fee.'
+        : 'I cannot guarantee a delivery time, but I will update you in writing as soon as I verify it.';
+      outBadge = 'NO GUARANTEE — BEST EFFORT';
+    } else if (hardBan === 'FEE_LEAK') {
+      outSay = `Our carrier pays our dispatch fee separately, so it never changes your rate. ${this.buildStageBridge()}`;
+      outBadge = 'BROKER: FEE DEFLECT';
+    } else if (hardBan === 'FLOOR_LEAK') {
+      outSay = 'Truck operating costs on this lane are high right now. What is the best all-in rate your customer can approve?';
+      outBadge = 'RATE — COSTS';
+    } else if (hardBan === 'DRIVER_PHONE_INVENTED') {
+      outSay = 'Let me confirm the exact driver contact with the carrier in sixty seconds so I give you the accurate number.';
+      outBadge = 'DRIVER CONTACT CHECK (STALL)';
+    } else if (hardBan === 'LOCATION_LIE') {
+      outSay = "I'm based in Pakistan and work US hours on a US number. " + this.buildStageBridge();
+      outBadge = 'HONEST LOCATION';
+    } else if (hardBan === 'NOTIFIED_INVENTED') {
+      outSay = 'I am updating the broker in writing right now with the verified facts and exact location.';
+      outBadge = 'BROKER UPDATE — IN WRITING';
     }
     if (
       !/dispatch fee/i.test(outSay) &&
@@ -2079,6 +2157,45 @@ export class CallSessionEngine {
     }
 
     const { ex, evalText } = this.extractWithWindow(clean);
+    // Fee question on an established broker load / live problem call:
+    // deflect, never flip to carrier sales or leak the carrier fee.
+    const feeDeflectContext = Boolean(
+      (this.facts.origin_market && this.facts.destination_market) ||
+        (this.facts.broker_offer_total && this.facts.loaded_miles) ||
+        this.initialCallMode === 'PROBLEM' || this.initialCallMode === 'EMERGENCY' ||
+        this.facts.problem_kind || this.facts.report_problem_kind || this.facts.report_emergency_kind
+    );
+    const feeQuestionThisTurn = this.isFeeQuestionText(clean, ex);
+    if (feeQuestionThisTurn && feeDeflectContext && this.facts.call_mode !== 'CARRIER_SALES') {
+      ex.is_fee_question = false;
+      ex.carrier_topics = ex.carrier_topics.filter((t) => t !== 'FEE_FLAT_PCT' && t !== 'FIRST_LOAD_FREE');
+      if (ex.carrier_objection === 'FEE') ex.carrier_objection = undefined;
+      ex.carrier_objections_found = ex.carrier_objections_found.filter((o) => o !== 'FEE');
+    }
+    // "Your counter is too high" is rate pushback, never non-payment.
+    if (/\btoo high\b/i.test(clean) && !/\b(?:unpaid|invoice|past due|won'?t pay|will not pay)\b/i.test(clean)) {
+      ex.paperwork_topic = undefined;
+      if (ex.broker_problem_kind === 'NON_PAYMENT' as never) ex.broker_problem_kind = undefined;
+    }
+    // Hard requirements (TWIC/team/liftgate/hazmat/food-grade/straps):
+    // note + stall, never silently book.
+    if (this.facts.call_mode === 'BROKER' || this.initialCallMode === 'BROKER') {
+      const reqs: Array<[RegExp, string]> = [
+        [/\btwic\b/i, 'TWIC card required'],
+        [/\bteam driver\b|\bteam service\b/i, 'Team driver required'],
+        [/\bliftgate\b/i, 'Liftgate required'],
+        [/\bhazmat\b/i, 'Hazmat endorsement required'],
+        [/\bfood[- ]grade\b|\bwashout certificate\b/i, 'Food-grade / washout certificate required'],
+        [/\bstraps?\b[^.!?]{0,30}\bedge protectors?\b|\bedge protectors?\b/i, 'Straps and edge protectors required'],
+      ];
+      for (const [re, label] of reqs) {
+        if (re.test(clean) && !this.hardRequirements.includes(label)) {
+          this.hardRequirements.push(label);
+          const note = `Requirement: ${label} — confirm with carrier before booking`;
+          if (!this.facts.accessorial_notes.includes(note)) this.facts.accessorial_notes.push(note);
+        }
+      }
+    }
     if (ex.carrier_email) this.carrierEmail = ex.carrier_email;
     if (ex.carrier_mc) this.carrierMc = ex.carrier_mc;
     if (ex.no_emergency || ex.normal_update) this.noEmergencyFlag = true;
@@ -2144,17 +2261,24 @@ export class CallSessionEngine {
     // hard opt-out never revokes it.
     {
       let sawOptOutSentence = false;
+      this.optOutReversedThisTurn = false;
       for (const sentence of clean.split(/(?<=[.!?])\s+/)) {
         if (this.isOptOutText(sentence)) {
           sawOptOutSentence = true;
           this.carrierOptedOut = true;
           this.facts.followup_opted_out = true;
+          this.optOutReversed = false;
+          this.optOutReversedThisTurn = false;
         } else if (this.carrierOptedOut && this.isOptOutRevokeText(sentence)) {
           this.revokeOptOut();
+          this.optOutReversed = true;
+          this.optOutReversedThisTurn = true;
         }
       }
       if (this.carrierOptedOut && !sawOptOutSentence && this.isOptOutRevokeText(clean)) {
         this.revokeOptOut();
+        this.optOutReversed = true;
+        this.optOutReversedThisTurn = true;
       }
       ex.carrier_opted_out = this.carrierOptedOut || undefined;
       if (this.carrierOptedOut) {
@@ -2187,10 +2311,34 @@ export class CallSessionEngine {
       // we lost the load" after a deal is a cancellation, not a reopen.
       this.loadCovered = false;
       this.facts.load_covered = false;
+    } else if (ex.total_rate && ex.loaded_miles && ex.origin && ex.destination &&
+        (this.loadCovered || this.isCoveredText(clean))) {
+      this.clearAcceptance(false);
+      this.acceptanceInvalidated = false;
+      this.acceptanceInvalidatedLine = -1;
+      this.facts.counters_made = 0;
+      this.facts.last_counter_sent = null;
+      this.facts.target_counter_total = null;
+      this.facts.initial_offer_total = null;
+      this.stage = 'DISCOVERY';
+      this.loadCovered = false;
+      this.facts.load_covered = false;
     } else if (this.isCoveredText(clean) && this.facts.call_mode !== 'CARRIER_SALES') {
       this.loadCovered = true;
       this.facts.load_covered = true;
     } else if (ex.total_rate && ex.loaded_miles && ex.origin && ex.destination) {
+      // Genuinely new second load after covered/cancel: stale fell-off /
+      // material-change state must not poison it.
+      if (this.loadCovered || this.acceptanceInvalidated) {
+        this.clearAcceptance(false);
+        this.acceptanceInvalidated = false;
+        this.acceptanceInvalidatedLine = -1;
+        this.facts.counters_made = 0;
+        this.facts.last_counter_sent = null;
+        this.facts.target_counter_total = null;
+        this.facts.initial_offer_total = null;
+        this.stage = 'DISCOVERY';
+      }
       this.loadCovered = false;
       this.facts.load_covered = false;
     }
@@ -2287,6 +2435,22 @@ export class CallSessionEngine {
       } else if (/\b(?:tornado|severe weather|flooding|flood water|hurricane|blizzard|ice storm)\b/i.test(clean)) {
         ex.emergency_kind = 'SEVERE_WEATHER';
       }
+    }
+    // Resolved -> NEW problem: stale resolved/location/next-action clear,
+    // live kind/location follow the new issue.
+    if ((this.problemResolvedExplicit || this.falseAlarmResolved) &&
+        (ex.emergency_kind || ex.reefer_spoilage_risk || (ex.problem_kind && /\b(?:now|again|new problem|also|but)\b/i.test(clean))) &&
+        !this.isProblemResolvedText(clean) && !this.isFalseAlarmText(clean)) {
+      this.problemResolvedExplicit = false;
+      this.falseAlarmResolved = false;
+      this.facts.false_alarm_resolved = false;
+      this.facts.carrier_decision = '';
+      this.facts.next_update_time = 'In 15 minutes';
+      const nearCity = clean.match(/\bnear\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+(Texas|Oklahoma|Kansas|New Mexico|Arizona|Colorado)\b/);
+      if (nearCity) this.facts.problem_location = `${nearCity[1]}, ${nearCity[2]}`;
+      else if (ex.location_mention) this.facts.problem_location = ex.location_mention;
+      if (ex.emergency_kind) { this.facts.emergency_kind = ex.emergency_kind; this.facts.report_emergency_kind = ex.emergency_kind; }
+      if (ex.problem_kind) { this.facts.problem_kind = ex.problem_kind; this.facts.report_problem_kind = ex.problem_kind; }
     }
     // Carrier detection FIRST and unblocked: fee/carrier hints flip to
     // CARRIER_SALES even if an invented lane/miles/rate was already stored.
@@ -2391,9 +2555,56 @@ export class CallSessionEngine {
       }
     }
     if (ex.carrier_preferences_found.length > 0) {
-      this.facts.carrier_preferences = Array.from(
-        new Set([...(this.facts.carrier_preferences || []), ...ex.carrier_preferences_found])
-      );
+      let prefs = [...(this.facts.carrier_preferences || [])];
+      if (/\bcorrection\b/i.test(clean)) {
+        if (ex.carrier_preferences_found.some((x) => /^Minimum \$/.test(x))) prefs = prefs.filter((x) => !/^Minimum \$/.test(x));
+        if (ex.carrier_preferences_found.some((x) => /^Deadhead limit/.test(x))) prefs = prefs.filter((x) => !/^Deadhead limit/.test(x));
+      }
+      this.facts.carrier_preferences = Array.from(new Set([...prefs, ...ex.carrier_preferences_found]));
+    }
+    // Fleet corrections / availability / mismatch flags (carrier report).
+    if (this.facts.call_mode === 'CARRIER_SALES' || this.sawCarrierSalesSignal) {
+      const addPref = (label: string) => {
+        this.facts.carrier_preferences = Array.from(new Set([...(this.facts.carrier_preferences || []), label]));
+      };
+      const numWord: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
+      const soldM = clean.match(/\bsold\s+(one|two|\d+)\b[^.!?]{0,40}?\b(one|two|three|four|five|\d+)\s+now\b/i);
+      if (soldM) {
+        const now = /^\d+$/.test(soldM[2]) ? Number(soldM[2]) : numWord[soldM[2].toLowerCase()];
+        if (now) {
+          this.facts.carrier_trucks_count = now;
+          this.carrierTrucksExplicit = true;
+          this.fleetCorrectionApplied = true;
+          if (this.carrierEquipmentList.length === 1) this.carrierEquipmentList[0].count = now;
+          addPref(`Fleet corrected: sold one, ${now} trucks now`);
+        }
+      }
+      const typeCorr = clean.match(/\bthey are\s+(reefers?|dry vans?|flatbeds?)\b[^.!?]{0,30}?\bnot\s+(reefers?|dry vans?|flatbeds?)\b/i);
+      if (typeCorr) {
+        const to = /reefer/i.test(typeCorr[1]) ? 'reefer' : /flatbed/i.test(typeCorr[1]) ? 'flatbed' : 'dry_van';
+        const count = this.facts.carrier_trucks_count || this.carrierEquipmentList[0]?.count || null;
+        this.carrierEquipmentList = [{ equipment: to, count }];
+        this.facts.equipment = to as CallFacts['equipment'];
+        this.fleetCorrectionApplied = true;
+      }
+      if (/\bone truck and two trailers\b/i.test(clean)) {
+        this.facts.carrier_trucks_count = 1;
+        this.carrierTrucksExplicit = true;
+        addPref('1 truck, 2 trailers');
+      }
+      const rollM = clean.match(/\bonly\s+(one|two|three|\d+)\s+are rolling\b[^.!?]{0,40}?\b(one|two|\d+)\s+is in the shop\b/i);
+      if (rollM) addPref(`Only ${rollM[1]} rolling — ${rollM[2]} in shop`);
+      const shopM = clean.match(/\b(one|two|\d+)\s+in the shop\b[^.!?]{0,30}?\bback\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i);
+      if (shopM) addPref(`${shopM[1]} in shop, back ${shopM[2]}`);
+      const totalM = clean.match(/\b(one|two|three|four|five|six|\d+)\s+trucks? total\b/i);
+      if (totalM && this.carrierEquipmentList.length > 0) {
+        const stated = /^\d+$/.test(totalM[1]) ? Number(totalM[1]) : numWord[totalM[1].toLowerCase()];
+        const sum = this.carrierEquipmentList.reduce((a, e) => a + (e.count || 0), 0);
+        if (stated && sum && stated !== sum) addPref(`Fleet total mismatch: stated ${stated}, equipment adds to ${sum} — confirm`);
+      }
+      if (/\bnever\s+(?:send (?:me|us) to\s+)?new york city\b|\bnever\s+nyc\b/i.test(clean)) addPref('No New York City');
+      if (/\bapprove the rate with me first\b/i.test(clean)) addPref('Carrier approves rate before booking');
+      if (/\bfree load on one truck\b/i.test(clean)) addPref('Trial: free first load on one truck');
     }
     // Positive places ("love Chicago", "no problem with Miami") remove any
     // stale no-go preference for that place; they never create one.
@@ -2422,6 +2633,11 @@ export class CallSessionEngine {
     // Update persistent State Board (lock Carrier/Broker intro name & company against mid-call noise unless explicit correction)
     const isCorrection = ex.is_correction;
     const parsedName = this.parseNameCorrection(clean);
+    const surnameCorr = clean.match(/\bmy name is\s+([A-Z][a-z]+)\s*,\s*[A-Z](?:\s+[A-Z]){2,}\b/);
+    if (surnameCorr && this.facts.broker_name.includes(' ')) {
+      const first = this.facts.broker_name.split(' ')[0];
+      parsedName.name = `${first} ${surnameCorr[1]}`;
+    }
     if (parsedName.name && this.isPlausiblePersonName(parsedName.name)) {
       this.nameCorrectionApplied = true;
       this.facts.broker_name = parsedName.name;
@@ -2523,7 +2739,10 @@ export class CallSessionEngine {
       }
       this.clearCarrierFreightFields();
     } else {
-      this.mergeOriginDestination(ex, evalText);
+      // Problem/emergency calls: a delivery city is not a lane origin.
+      if (!((this.initialCallMode === 'PROBLEM' || this.initialCallMode === 'EMERGENCY') && !(ex.total_rate && ex.loaded_miles))) {
+        this.mergeOriginDestination(ex, evalText);
+      }
     }
     if (this.facts.call_mode !== 'CARRIER_SALES' && ex.loaded_miles) this.facts.loaded_miles = ex.loaded_miles;
     if (this.facts.call_mode !== 'CARRIER_SALES' && ex.deadhead_miles !== undefined) this.facts.deadhead_miles = ex.deadhead_miles;
@@ -2548,7 +2767,8 @@ export class CallSessionEngine {
         ex.problem_kind ||
         ex.emergency_kind)
     ) {
-      if (
+      const deliveryCityMention = /\bdeliver(?:y|ing)?\b[^.!?]{0,60}$/i.test(clean.slice(0, clean.toLowerCase().indexOf(ex.location_mention.split(',')[0].toLowerCase())));
+      if (!deliveryCityMention &&
         problemLocationScore(ex.location_mention) >=
         problemLocationScore(this.facts.problem_location || '')
       ) {
@@ -2628,7 +2848,7 @@ export class CallSessionEngine {
     if (ex.profile_requests.includes('EMAIL')) this.facts.email_requested = true;
     if (ex.is_broker_goodbye) this.facts.goodbye_heard = true;
     if (ex.accessorial_mentions.length > 0) {
-      const structured = extractStructuredAccessorialNotes(clean);
+      const structured = extractStructuredAccessorialNotes(evalText);
       for (const note of structured) {
         const prefix = note.split(':')[0];
         const existIdx = this.facts.accessorial_notes.findIndex((n) => n.startsWith(`${prefix}:`));
@@ -2646,6 +2866,18 @@ export class CallSessionEngine {
     // Rate update (including corrections + unexpected jump detection!)
     const prevOfferBeforeThisTurn = this.facts.broker_offer_total;
     const prevCounterTarget = this.facts.target_counter_total;
+    this.readbackTrapNote = '';
+    const sameTurnDeal = clean.match(/\b(?:deal|booked|agreed) at\s*\$?\s*([0-9][0-9,]*)\b/i);
+    const sameTurnConfirm = clean.match(/\bconfirming\b[^.!?]*\$\s*([0-9][0-9,]*)\b/i);
+    if (sameTurnDeal && sameTurnConfirm && Number(sameTurnConfirm[1].replace(/,/g,'')) < Number(sameTurnDeal[1].replace(/,/g,''))) {
+      this.readbackTrapNote = `agreed $${Number(sameTurnDeal[1].replace(/,/g,'')).toLocaleString()}, not $${Number(sameTurnConfirm[1].replace(/,/g,'')).toLocaleString()}`;
+      ex.total_rate = Number(sameTurnDeal[1].replace(/,/g,''));
+    } else if (acceptedBeforeTurn && prevAgreedRate !== null && ex.total_rate && ex.total_rate < prevAgreedRate &&
+        /\b(?:confirming|correct|read[- ]?back|so we(?:'re| are)|just to confirm)\b/i.test(clean) &&
+        !/\b(?:correction|actually|rate is now|cut|dropped|changed)\b/i.test(clean)) {
+      this.readbackTrapNote = `agreed $${prevAgreedRate.toLocaleString()}, not $${ex.total_rate.toLocaleString()}`;
+      ex.total_rate = undefined;
+    }
     if (this.facts.call_mode === 'CARRIER_SALES') {
       this.clearCarrierFreightFields();
     } else if (ex.total_rate) {
@@ -2745,8 +2977,12 @@ export class CallSessionEngine {
     // the agreed rate or fixes the pickup clock updates the agreed
     // terms and confirms, never counters.
     if (this.facts.call_mode !== 'CARRIER_SALES') {
-      const acceptCounterCue = /\b(?:accept(?:ed|s)?\s+(?:your|the)\s+counter|counter works|your counter (?:works|is fine))\b/i.test(clean);
-      const counterAmount = this.facts.last_counter_sent ?? this.facts.target_counter_total;
+      const acceptCounterCue = /\b(?:accept(?:ed|s)?\s+(?:your|the)\s+counter|counter works|your counter (?:works|is fine)|your number works|book it at your number|at your number)\b/i.test(clean);
+      const midpointCue = /\b(?:split the difference|meet (?:me )?in the middle|meet halfway|split it)\b/i.test(clean);
+      this.midpointAgreedThisTurn = false;
+      // Only a counter actually SPOKEN counts for "your number works";
+      // an internal target never spoken must not become the agreed rate.
+      const counterAmount = this.facts.last_counter_sent ?? null;
       const cancelledThisTurn = this.loadCovered && this.isCoveredText(clean);
       if (acceptanceThisTurn === 'negated') {
         // Keep the agreed rate on a cancel/covered load so the report
@@ -2770,12 +3006,22 @@ export class CallSessionEngine {
           this.acceptanceInvalidatedLine = -1;
           // Accepting OUR counter records the counter amount, never the
           // broker's older lower offer.
-          this.facts.agreed_rate_total = acceptCounterCue && counterAmount
-            ? counterAmount
-            : ex.total_rate ?? this.facts.broker_offer_total ?? counterAmount;
+          const midpointBase = this.facts.last_counter_sent ?? this.facts.target_counter_total;
+          const midpoint = midpointCue && midpointBase && prevOfferBeforeThisTurn
+            ? Math.round(((midpointBase + prevOfferBeforeThisTurn) / 2) / 5) * 5
+            : null;
+          if (midpoint) this.midpointAgreedThisTurn = true;
+          this.facts.agreed_rate_total = midpoint
+            ? midpoint
+            : acceptCounterCue && counterAmount
+              ? counterAmount
+              : acceptCounterCue && !counterAmount
+                ? this.facts.broker_offer_total
+                : ex.total_rate ?? this.facts.broker_offer_total ?? counterAmount;
+          if (midpoint) this.facts.broker_offer_total = midpoint;
           if (acceptCounterCue && counterAmount) this.facts.broker_offer_total = counterAmount;
         }
-      } else if (acceptedBeforeTurn && prevAcceptanceSnapshot) {
+      } else if (acceptedBeforeTurn && prevAcceptanceSnapshot && !this.readbackTrapNote) {
         const rateCut =
           Boolean(ex.total_rate) && prevAgreedRate !== null && ex.total_rate! < prevAgreedRate;
         const rateCorrectionUp =
@@ -3054,10 +3300,101 @@ export class CallSessionEngine {
         'FAST_PATH'
       );
     }
+    // Rate RANGE quoted ("$700 to $800" / "between seven hundred and
+    // eight hundred"): never counter/book off a range — ask for one
+    // exact firm number, naming the lane and both ends.
+    if (this.facts.call_mode === 'BROKER' && ex.rate_range) {
+      const lane =
+        this.facts.origin_text && this.facts.destination_text
+          ? ` for ${this.facts.origin_text} to ${this.facts.destination_text}`
+          : '';
+      return done(
+        `Thank you — I need one exact firm rate, not a $${ex.rate_range.lo.toLocaleString()} to $${ex.rate_range.hi.toLocaleString()} range. What exact all-in number can your customer approve${lane}?`,
+        `Range $${ex.rate_range.lo}-$${ex.rate_range.hi} firm nahi — exact number maango, range par book/counter nahi`,
+        'BROKER: RATE RANGE — EXACT FIRM RATE',
+        'FAST_PATH'
+      );
+    }
+    // "What range are you looking for?" — answer with our number/lane,
+    // never repeat the generic can't-make-it-work line.
+    if (
+      this.facts.call_mode === 'BROKER' &&
+      /\b(?:what|which)\s+range\b|\brange\s+(?:are|were)\s+you\b|\byour\s+(?:price\s+)?range\b/i.test(clean)
+    ) {
+      const target = this.facts.target_counter_total ?? this.facts.last_counter_sent;
+      const lane =
+        this.facts.origin_text && this.facts.destination_text
+          ? `${this.facts.origin_text} to ${this.facts.destination_text}`
+          : 'this lane';
+      const miles = this.facts.loaded_miles ? `, ${this.facts.loaded_miles} miles` : '';
+      const offer = this.facts.broker_offer_total;
+      const targetWithinCap = target && (!offer || target <= offer * 1.3);
+      return done(
+        targetWithinCap
+          ? `For ${lane}${miles}, we need $${target!.toLocaleString()} all-in. Can your customer approve that exact number?`
+          : offer
+            ? `For ${lane}${miles}, your $${offer.toLocaleString()} offer is below our truck costs. What is the best exact all-in number your customer can approve?`
+            : `For ${lane}${miles}, I need your best exact all-in number first. What can your customer approve?`,
+        'Range sawal ka specific jawab — lane/miles/number ke saath, generic repeat nahi',
+        'BROKER: RANGE QUESTION',
+        'FAST_PATH'
+      );
+    }
+    // Extra-stops update on an established lane: acknowledge the stops
+    // specifically and keep the same lane/rate discussion — never the
+    // two-loads line or a generic repeat.
+    if (
+      this.facts.call_mode === 'BROKER' &&
+      /\b(?:extra\s+stops?|(?:first|second|third|one|two|three|four|\d+)\s+(?:extra\s+)?stops?|stops?\s+(?:in|at)\s+[A-Z][a-z])/i.test(clean) &&
+      !this.isOptOutText(clean) &&
+      !ex.total_rate &&
+      this.facts.origin_text &&
+      this.facts.destination_text &&
+      !this.explicitAcceptance &&
+      !this.conditionalAcceptance
+    ) {
+      const stopCities = clean.match(
+        /\bstops?\s+(?:in|at)\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}(?:\s+and\s+[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2})?)/i
+      );
+      const offer = this.facts.broker_offer_total;
+      return done(
+        `Got it — ${stopCities ? `stop in ${stopCities[1].trim().replace(/\s+(?:before|on(?: the way)?|then|final).*$/i, '')} noted, ` : 'extra stops noted, '}same load ${this.facts.origin_text} to ${this.facts.destination_text}. ${offer ? `With the extra stop time, $${offer.toLocaleString()} will not work — what is the best all-in rate your customer can approve?` : 'What is the best all-in rate your customer can approve with the stops?'}`,
+        'Stops update specific acknowledge karo — lane wahi, rate stops ke saath dobara poochho',
+        'BROKER: EXTRA STOPS NOTED',
+        'FAST_PATH'
+      );
+    }
+    // Broker opt-out REVERSAL: acknowledge the change of mind by name
+    // and go straight back to the load — never a generic counter repeat
+    // and never WALKED_AWAY (outcome handled in finalize).
+    if (
+      this.facts.call_mode === 'BROKER' &&
+      this.optOutReversedThisTurn &&
+      !this.carrierOptedOut &&
+      !/\bcall me (?:tomorrow|monday|tuesday|wednesday|thursday|friday|back)\b/i.test(clean)
+    ) {
+      const lane =
+        this.facts.origin_text && this.facts.destination_text
+          ? `${this.facts.origin_text} to ${this.facts.destination_text}`
+          : null;
+      const offer = ex.total_rate ?? this.facts.broker_offer_total;
+      return done(
+        lane && offer
+          ? `No problem at all, thank you — I will keep you on our list. Back to your $${offer.toLocaleString()} offer on ${lane} — is it still open, and what is the best all-in rate your customer can approve?`
+          : lane
+            ? `No problem at all, thank you — I will keep you on our list. Back to the load, ${lane} — what does it pay all-in?`
+            : `No problem at all, thank you — I will keep you on our list. What load do you have for my truck today?`,
+        'Broker opt-out reversal — list par rakho, load par wapas specific sawal',
+        'BROKER: OPT-OUT REVERSED',
+        'FAST_PATH'
+      );
+    }
     // 1) CALLBACK REMINDER (broker calls; due time is the spoken due
     // day/time/timezone, never "now")
     const callbackText = this.parseCallbackText(clean) || ex.callback_request || '';
-    if (callbackText && this.facts.call_mode !== 'CARRIER_SALES' && !this.explicitAcceptance) {
+    if (callbackText && this.facts.call_mode !== 'CARRIER_SALES' && !this.explicitAcceptance &&
+        !(ex.total_rate && ex.loaded_miles && ex.origin && ex.destination) &&
+        !(/\b\d{3}[-. ]\d{3}[-. ]\d{4}\b/.test(clean) && !/\b(?:tomorrow|today|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next week|morning|afternoon|evening)\b/i.test(clean))) {
       this.stage = 'CALLBACK';
       this.facts.callback_requested_text = callbackText;
       this.facts.callback_due_text = this.callbackDueRaw(callbackText);
@@ -3151,6 +3488,24 @@ export class CallSessionEngine {
       );
     }
 
+    // Fee deflect on established broker/problem call (no amount spoken).
+    if (feeQuestionThisTurn && feeDeflectContext && this.facts.call_mode !== 'CARRIER_SALES') {
+      if (this.facts.call_mode === 'PROBLEM' || this.facts.call_mode === 'EMERGENCY' || this.facts.problem_kind || this.facts.report_problem_kind) {
+        return done(
+          'I will put this problem update in writing for you right now with the verified facts. Dispatch billing is handled separately with the carrier and never changes this load.',
+          'Problem call par fee sawal — carrier flip nahi, amount nahi, written update pehle',
+          'PROBLEM: FEE DEFLECT — WRITTEN UPDATE',
+          'FAST_PATH'
+        );
+      }
+      return done(
+        'The carrier pays dispatch separately, and it never changes your rate on this load. What is the best all-in rate your customer can approve?',
+        'Broker fee sawal — carrier flip nahi, $250 leak nahi, rate par wapas',
+        'BROKER: FEE DEFLECT',
+        'FAST_PATH'
+      );
+    }
+
     // 1B) CARRIER SALES MODE & OBJECTION FLOW (Max 2 short simple sentences, every carrier Q answered <1s, zero catch-all stall)
     if (
       this.facts.call_mode === 'CARRIER_SALES' ||
@@ -3228,18 +3583,33 @@ export class CallSessionEngine {
         this.facts.broker_accepted = false;
       }
 
+      const strongCommit =
+        /\b(?:let'?s start|sign\s+(?:me\s+|us\s+)?up|start monday|you have a deal|we have a deal|onboard\s+(?:us|me)|we want to start|i want to start|let'?s do it)\b/i.test(
+          clean
+        );
       const explicitStartCommit =
-        (/\b(?:yes|yeah|sure|ok|okay|alright|let'?s|let\s+us)\b.*\b(?:start|begin|do\s+it|try\s+(?:a|one)\s*(?:load|week)(?:\s+trial)?|sign\s+up|go\s+ahead|monday)\b/i.test(
+        (/\b(?:yes|yeah|sure|ok|okay|alright|let'?s|let\s+us)\b.*\b(?:start|begin|do\s+it|try\s+(?:a|one|the)\s*(?:free\s+)?(?:load|week)(?:\s+trial)?|try\s+the\s+free\s+load|sign\s+(?:me\s+|us\s+)?up|go\s+ahead|monday|onboard\s+(?:us|me)|i\s+agree|we\s+agree)\b/i.test(
           clean
         ) ||
-          /\b(?:i'?m\s+in|we'?re\s+in|book\s+my\s+truck|let'?s\s+get\s+started|one\s+(?:load|week)\s+trial\s+works)\b/i.test(
+          /\b(?:i'?m\s+in|we'?re\s+in|book\s+my\s+truck|let'?s\s+get\s+started|one\s+(?:load|week)\s+trial\s+works|you have a deal|we have a deal|sign\s+(?:me\s+|us\s+)?up|onboard\s+(?:us|me))\b/i.test(
             clean
           )) &&
-        (!isConditionalOrQuestion || /\b(?:let'?s start|sign up|start monday)\b/i.test(clean)) &&
-        (!isDeferredFollowup || /\b(?:let'?s start|sign up)\b/i.test(clean)) &&
+        // A docs question after a clear yes ("Yes, we want to start.
+        // What do you need from me?") is a commit, not a conditional.
+        (!isConditionalOrQuestion ||
+          strongCommit ||
+          /\bwhat do you need from (?:me|us)\b/i.test(clean)) &&
+        // Hypothetical soft-yes ("If I say yes, Monday, what do you
+        // need from me?") is a question, never a commit.
+        !/\bif i (?:say|decide|start|agree|sign)\b/i.test(clean) &&
+        (!isDeferredFollowup || strongCommit) &&
         !this.hasNegatedDeal(clean) &&
-        !/\b(?:not starting|not signing|don'?t sign me up|do not sign me up|let'?s not|maybe later|not monday|not yet|hold off)\b/i.test(clean) &&
-        (ex.carrier_objection !== 'SEND_INFO' || /\b(?:let'?s start|sign up)\b/i.test(clean)) &&
+        !/\b(?:not starting|not signing|don'?t sign (?:me|us) up|do not sign (?:me|us) up|let'?s not|maybe later|not monday|not yet|hold off|no deal|not a deal)\b/i.test(clean) &&
+        // Fee negotiation is not a commit: "Do $150 a week and we have
+        // a deal" must hold $250, never book at the wrong fee.
+        !/\btoo much\b/i.test(clean) &&
+        !/\$\s*(?!250\b)\d/i.test(clean) &&
+        (ex.carrier_objection !== 'SEND_INFO' || strongCommit) &&
         ex.carrier_objection !== 'NEED_TO_THINK' &&
         !ex.callback_request &&
         !callbackText &&
@@ -3314,6 +3684,67 @@ export class CallSessionEngine {
           );
         }
 
+        // Wrong number / voicemail / retiring / soft deferral / channels /
+        // callback timing / fee negotiation / legality / experience.
+        if (/\bwrong number\b|\bno one by that name\b|\bnot a carrier\b/i.test(clean)) {
+          this.carrierNotFitReason = 'Wrong number — do not call again';
+          return done('I am sorry for the trouble — I will remove this number right away. Thank you for letting me know, have a good day!',
+            'Wrong number: sorry bolo, number remove karo, dobara call nahi', 'CARRIER: WRONG NUMBER', 'FAST_PATH');
+        }
+        if (/\bvoicemail\b|\bleave a message\b|\bafter the beep\b/i.test(clean)) {
+          this.carrierNoAnswerReason = 'Voicemail — leave short message, follow up once';
+          return done('Hi, this is Ali Gohar with Gohar Dispatch, we help carriers find loads with the first load free. Please call me back at your convenience, thank you and drive safe!',
+            'Voicemail: short message chhodo, carrier invent mat karo', 'CARRIER: VOICEMAIL', 'FAST_PATH');
+        }
+        if (/\bretiring\b|\bselling (?:my|the|all) trucks\b|\bclosing (?:the )?business\b|\bgetting out of trucking\b/i.test(clean)) {
+          this.carrierNotFitReason = 'Retiring / selling trucks — not a fit';
+          return done('I understand, and I wish you the very best in retirement. Thank you for your time, and take care!',
+            'Retiring carrier NOT_FIT — warm goodbye, callback list nahi', 'CARRIER: RETIRING — NOT FIT', 'FAST_PATH');
+        }
+        if (/\bnot interested right now\b|\bbusy this (?:month|week)\b/i.test(clean)) {
+          this.carrierEnding = 'CALLBACK';
+          this.stage = 'CALLBACK';
+          this.facts.callback_requested_text = 'call back next month';
+          this.facts.callback_due_text = 'next month';
+          return done('No problem at all, I respect that you are busy right now. I will check back next month, and feel free to reach out sooner anytime!',
+            'Soft not interested: permanent opt-out nahi, next month warm callback', 'CARRIER: SOFT DEFER — CALLBACK', 'FAST_PATH');
+        }
+        const channelM = clean.match(/\b(?:send|text|message|mail)\b[^.!?]{0,40}?\b(whatsapp|text|mail|agreement|details|info)\b|\b(whatsapp|text me|by mail|in the mail|mail me)\b/i);
+        if (channelM && /\b(?:whatsapp|text me|mail me|by mail|in the mail|send (?:it )?(?:by|via) (?:text|whatsapp|mail))\b/i.test(clean)) {
+          const ch = /whatsapp/i.test(clean) ? 'WhatsApp' : /\bmail\b/i.test(clean) && !/email/i.test(clean) ? 'mail' : 'text';
+          this.carrierChannel = ch;
+          this.carrierEnding = 'SEND_INFO';
+          this.facts.carrier_send_info_requested = true;
+          if (/\b(?:do not call|don'?t call|no phone calls|no calls)\b/i.test(clean)) this.carrierNoCall = true;
+          return done(`Understood — I will send the details by ${ch}${this.carrierNoCall ? ' and will not call you' : ''}. Thank you for your time, drive safe!`,
+            `Channel respect: ${ch} par bhejo, call instruction follow karo`, `CARRIER: SEND VIA ${ch.toUpperCase()}`, 'FAST_PATH');
+        }
+        const cbWhen = clean.match(/\bcall\s+(?:me\s+)?(?:back\s+)?(in\s+(?:two|2|three|3|four|4)\s+weeks?|on\s+the\s+\d{1,2}(?:st|nd|rd|th)|in\s+(?:january|february|march|april|may|june|july|august|september|october|november|december))\b/i);
+        if (cbWhen) {
+          this.carrierEnding = 'CALLBACK';
+          this.stage = 'CALLBACK';
+          this.facts.callback_requested_text = `call back ${cbWhen[1].toLowerCase()}`;
+          this.facts.callback_due_text = cbWhen[1].toLowerCase();
+          return done(`Sounds good, I will call you back ${cbWhen[1].toLowerCase()}. Thank you for your time, drive safe!`,
+            'Callback timing exact note karo — tomorrow invent mat karo', 'CARRIER: CALLBACK TIMING', 'FAST_PATH');
+        }
+        if (/\b\$?\s*(?:150|100|200)\s*(?:a|per)?\s*week\b[^.!?]{0,40}?\bdeal\b|\btoo much\b[^.!?]{0,40}?\bdo\s+\$?\s*\d+/i.test(clean)) {
+          this.facts.carrier_fee_discussed = 'First load free; $250/truck/week (Monday advance, $0 if 0 loads booked)';
+          applyEnding();
+          return done('I respect that, but our fee stays $250 per truck per week after the free first load, paid Monday in advance. Zero loads booked that week means zero fee, so the free load lets you judge the work first.',
+            'Fee negotiation: $250 hold karo, discount promise mat karo', 'CARRIER: FEE HOLD $250', 'FAST_PATH');
+        }
+        if (/\bis this legal\b|\bown mc\b|\byour own mc\b|\bdispatcher mc\b/i.test(clean)) {
+          applyEnding();
+          return done('As a dispatcher I do not have my own MC — I work under your carrier authority with a signed dispatch agreement, and rate cons stay in your name. You approve every rate before I book anything.',
+            'Legality/MC: dispatcher ka apna MC nahi, carrier authority + agreement', 'CARRIER: LEGALITY / NO OWN MC', 'FAST_PATH');
+        }
+        if (/\bhow (?:long|much experience)\b|\byour experience\b|\bexperience do you have\b/i.test(clean)) {
+          applyEnding();
+          return done('I will not invent years for you — I handle load search, negotiation, and paperwork full US hours, and the first load is free so you can judge my work. You approve every rate before I book anything.',
+            'Experience: saal invent mat karo, free first load se judge karo', 'CARRIER: EXPERIENCE HONEST', 'FAST_PATH');
+        }
+
         // Payment methods: Zelle in any phrasing gets the honest Pakistan
         // line; PayPal/card/check/factoring-deduct are answered without
         // promising a rail, and never book the carrier.
@@ -3344,7 +3775,7 @@ export class CallSessionEngine {
               'FAST_PATH'
             );
           }
-          const methodLabel = paypalMention ? 'PayPal' : cardMention ? 'card' : checkMention ? 'check' : otherRail || 'that method';
+          const methodLabel = /cash ?app/i.test(clean) && /venmo/i.test(clean) ? 'CashApp or Venmo' : paypalMention ? 'PayPal' : cardMention ? 'card' : checkMention ? 'check' : otherRail ? otherRail.replace(/cash ?app/i, 'CashApp').replace(/venmo/i, 'Venmo') : 'that method';
           return done(
             `I cannot promise ${methodLabel} payment here, so exact payment details go in writing on the invoice before any fee is due. ${closingSecond('No payment before your free first load, and the fee is due Monday in advance.')}`,
             'Payment method promise mat karo — exact details writing mein, Monday advance',
@@ -3443,9 +3874,23 @@ export class CallSessionEngine {
           notes: `Carrier start/trial agreed: ${clean}`,
           created_at_iso: new Date().toISOString(),
         });
+        // Specific closing SAY: who, what deal, what happens next —
+        // never a generic awesome/email line.
+        const firstName = (this.facts.carrier_lead_name || '').split(' ')[0];
+        const company = this.facts.carrier_lead_company || '';
+        const who = firstName && company
+          ? `${firstName}, ${company} is in`
+          : company
+            ? `${company} is in`
+            : firstName
+              ? `${firstName}, you are in`
+              : 'You are in';
+        const startDay = /\bmonday\b/i.test(clean) ? 'start Monday' : 'get started';
         return done(
-          "Awesome — I'll email the one-page agreement right away so we can start Monday. Send your MC, COI, and W-9 when ready!",
-          'Carrier Monday start/trial pakka — agreement bhejo aur docs maango',
+          this.carrierNoEmail
+            ? `Perfect — ${who}: first load free, then $250 per truck per week. I will not email you; please send your MC, COI, and W-9 so we can ${startDay}.`
+            : `Perfect — ${who}: first load free, then $250 per truck per week. I will email the one-page agreement now; please send your MC, COI, and W-9 so we can ${startDay}.`,
+          'Carrier trial pakka — naam/company, free first load, $250/wk, agreement + MC/COI/W-9 specific bolo',
           'CARRIER TRIAL BOOKED',
           'FAST_PATH'
         );
@@ -4160,6 +4605,26 @@ export class CallSessionEngine {
         'FAST_PATH'
       );
     }
+    if (this.facts.call_mode === 'BROKER' && this.readbackTrapNote) {
+      return done(
+        `Hold on — we agreed ${this.readbackTrapNote}. Please confirm the agreed rate so the rate confirmation matches.`,
+        'Readback trap: agreed rate overwrite mat karo, broker ko correct karo',
+        'READBACK CORRECTION',
+        'FAST_PATH'
+      );
+    }
+    if (this.facts.call_mode === 'BROKER' && this.midpointAgreedThisTurn && this.facts.agreed_rate_total) {
+      const mid = this.facts.agreed_rate_total;
+      const gate = this.bookingGate(profile);
+      return done(
+        gate.ok
+          ? `Confirmed — we meet in the middle at $${mid.toLocaleString()} all-in. Please send the rate confirmation and I will sign it right back.`
+          : `Understood — we meet in the middle at $${mid.toLocaleString()} all-in, and I will confirm it with my carrier in sixty seconds before locking the load.`,
+        'Midpoint split confirm karo — initial offer book mat karo',
+        `MIDPOINT — $${mid.toLocaleString()}`,
+        'FAST_PATH'
+      );
+    }
     if (this.facts.call_mode === 'BROKER' && acceptanceThisTurn === 'conditional') {
       const agreed = this.facts.agreed_rate_total ?? this.facts.broker_offer_total;
       const emailBit =
@@ -4172,6 +4637,16 @@ export class CallSessionEngine {
           : `Understood — that is pending approval, so I will not lock the load yet. Please confirm once it is approved and I will book it right away${emailBit}.`,
         'Conditional deal — approval confirm kiye baghair BOOKED nahi, counter bhi nahi',
         'PENDING APPROVAL — NOT BOOKED',
+        'FAST_PATH'
+      );
+    }
+    if (this.facts.call_mode === 'BROKER' && this.hardRequirements.length > 0 &&
+        (acceptanceThisTurn === 'explicit' || acceptanceThisTurn === 'conditional' || this.explicitAcceptance)) {
+      const req = this.hardRequirements.join(', ').toLowerCase();
+      return done(
+        `Before I lock this load, I must confirm ${req} with my carrier in sixty seconds. I will not book it until that is verified.`,
+        `Hard requirement (${this.hardRequirements.join(', ')}) — carrier confirm kiye baghair BOOK nahi`,
+        'STALL — HARD REQUIREMENT',
         'FAST_PATH'
       );
     }
@@ -4476,6 +4951,20 @@ export class CallSessionEngine {
       if (pk === 'HOME_TIME' || pk === 'DRIVER_QUIT_REFUSE' || pk === 'TRUCK_IN_SHOP') {
         this.facts.next_update_time = 'In 20 minutes';
         return done('Understood — I will confirm the exact driver and truck status with the carrier right now and update you in twenty minutes. I will not promise a time I cannot verify.','Driver/truck status confirm karke update, fake promise nahi',`PROBLEM: ${pk.replace(/_/g,' ')}`,'FAST_PATH');
+      }
+      // Stage-advance patience: same problem + same location repeated
+      // with no new facts gets a patient holding line, not another
+      // safety interrogation or a rushed stage advance.
+      const problemKey = `${pk}|${locText}|${this.facts.load_number}`;
+      if (problemKey === this.lastProblemKey) this.problemRepeatCount += 1;
+      else { this.lastProblemKey = problemKey; this.problemRepeatCount = 0; }
+      if (this.problemRepeatCount >= 1 && !ex.location_mention && !ex.load_number) {
+        return done(
+          `I am still on it${loadBit} and I will update you in twenty minutes with verified news. Please tell me only if anything changes.`,
+          'Problem patience: same update repeat par safety interrogation dobara nahi, patient holding line',
+          `PROBLEM: ${pk.replace(/_/g, ' ')} — HOLDING`,
+          'FAST_PATH'
+        );
       }
       if (!this.facts.reefer_spoilage_risk) {
         this.facts.carrier_decision = 'Confirming carrier recovery / repair plan';
@@ -4899,7 +5388,7 @@ export class CallSessionEngine {
                 soloBadge = 'STALL — FIX ACCESSORIAL TERMS';
               } else {
                 qParts.push(
-                  `You can email me at ${profile.dispatch_email}, and let me confirm the exact lane and details with my carrier in sixty seconds before locking this load.`
+                  `You can email me at ${profile.dispatch_email}, and let me confirm the $${rateAmt.toLocaleString()} rate and exact details with my carrier in sixty seconds before locking this load.`
                 );
                 qWhy.push(`Booking gate pending: ${gate.reasons.join(', ')}`);
                 soloBadge = 'STALL — CONFIRM DETAILS';
@@ -5166,26 +5655,59 @@ export class CallSessionEngine {
       const terms = rateCfg.accessorial_terms;
       const list = ex.accessorial_mentions.join(', ');
       if (!isFreshFullLoadPitch) {
-        const accLine = [
-          ex.accessorial_mentions.includes('detention')
-            ? `detention is $${terms.detention_rate_per_hour_min} to $${terms.detention_rate_per_hour_max} an hour after ${terms.detention_free_hours} free hours`
-            : '',
-          ex.accessorial_mentions.includes('tonu')
-            ? `TONU is $${terms.tonu_min} to $${terms.tonu_max}`
-            : '',
-          ex.accessorial_mentions.includes('lumper')
-            ? `lumper fees are ${terms.lumper_policy}`
-            : '',
-          ex.accessorial_mentions.includes('layover')
-            ? `layover is $${terms.layover_per_day_min} to $${terms.layover_per_day_max} per day`
-            : '',
-        ]
-          .filter(Boolean)
-          .join(', and ');
-
+        // Specific SAY, never the generic standard-terms line: use the
+        // amount the broker actually stated ("lumper is $40" / "TONU
+        // $150") and ask for the exact figure when none was given.
+        const noteAmt = (prefix: string): number | null => {
+          const note = (this.facts.accessorial_notes || []).find((n) =>
+            n.toLowerCase().startsWith(`${prefix}:`)
+          );
+          const m = note?.match(/\$\s*([\d,]+)/);
+          return m ? Number(m[1].replace(/,/g, '')) : null;
+        };
+        const detNote = (this.facts.accessorial_notes || []).find((n) =>
+          /^detention:/i.test(n)
+        );
+        const detM = detNote?.match(/\$([\d,]+)\/hr(?:\s+after\s+([\d.]+)\s+(hrs|min))?/i);
+        const parts: string[] = [];
+        if (ex.accessorial_mentions.includes('lumper')) {
+          const amt = noteAmt('lumper');
+          parts.push(
+            amt
+              ? `the $${amt} lumper is reimbursed in full with the receipt`
+              : `please confirm the exact lumper amount, reimbursed in full with the receipt`
+          );
+        }
+        if (ex.accessorial_mentions.includes('tonu')) {
+          const amt = noteAmt('tonu');
+          parts.push(
+            amt
+              ? `TONU at $${amt} if the shipper cancels after dispatch works for us`
+              : `can you put TONU at $${terms.tonu_min} to $${terms.tonu_max} in writing if the shipper cancels after dispatch`
+          );
+        }
+        if (ex.accessorial_mentions.includes('detention')) {
+          parts.push(
+            detM
+              ? `detention at $${detM[1]} an hour${detM[2] ? ` after ${detM[2]} ${detM[3] === 'min' ? 'minutes' : 'free hours'}` : ''} works for us`
+              : `can you put detention at $${terms.detention_rate_per_hour_min} to $${terms.detention_rate_per_hour_max} an hour after ${terms.detention_free_hours} free hours in writing`
+          );
+        }
+        if (ex.accessorial_mentions.includes('layover')) {
+          const amt = noteAmt('layover');
+          parts.push(
+            amt
+              ? `layover at $${amt} a day works for us`
+              : `can you put layover at $${terms.layover_per_day_min} to $${terms.layover_per_day_max} a day in writing`
+          );
+        }
+        const accLine = parts.join(', and ');
+        const say = /^[A-Z]/.test(accLine)
+          ? `${accLine}. Please put that on the rate confirmation.`
+          : `Got it — ${accLine}. Please put that on the rate confirmation.`;
         return done(
-          `Standard terms work for us — ${accLine}. Does that match your rate confirmation?`,
-          `Detention ($50-75/hr), TONU ($150-250) aur lumper terms confirm karo`,
+          say,
+          `Accessorial amount specific confirm karo (${list}) — generic standard terms nahi, rate con par likhwao`,
           `TERMS: ${list.toUpperCase()}`,
           'FAST_PATH'
         );
@@ -5316,7 +5838,7 @@ export class CallSessionEngine {
       const gate = this.bookingGate(profile);
       if (!gate.ok) {
         this.advanceStage('MC_VERIFICATION');
-        const gateReason = gate.reasons[0] || '';
+        const gateReason = gate.reasons.find((r) => r.startsWith('HARD_REFUSE')) || gate.reasons[0] || '';
         if (gateReason === 'NEED_CARRIER_MC_AGREEMENT') {
           this.lastBonaFideStallFlag = 'BONA FIDE AGENT STALL: Carrier name, MC#, & signed agreement required in Profile before booking!';
           this.lastMissingProfileFlag = this.lastBonaFideStallFlag;
@@ -5540,7 +6062,7 @@ export class CallSessionEngine {
       const gate = this.bookingGate(profile);
       if (!gate.ok && gate.reasons[0] !== 'PLACEHOLDER_EMAIL') {
         this.advanceStage('MC_VERIFICATION');
-        const gateReason = gate.reasons[0] || '';
+        const gateReason = gate.reasons.find((r) => r.startsWith('HARD_REFUSE')) || gate.reasons[0] || '';
         if (gateReason === 'NEED_CARRIER_MC_AGREEMENT') {
           this.lastBonaFideStallFlag = 'BONA FIDE AGENT STALL: Carrier name, MC#, & signed agreement required in Profile before booking!';
           this.lastMissingProfileFlag = this.lastBonaFideStallFlag;
@@ -5660,7 +6182,7 @@ export class CallSessionEngine {
         this.lastCounter1AtMs = Date.now();
       }
       this.facts.target_counter_total = ev.counter_1_total;
-      this.facts.last_counter_sent = ev.counter_1_total;
+      this.facts.last_counter_sent = ev.below_cap_floor_gap ? null : ev.counter_1_total;
       this.facts.broker_moved_since_counter = false;
       this.pendingSilenceBanner = 'CHUP RAHO — broker ko bolne do (count to 7)';
 
@@ -5709,7 +6231,7 @@ export class CallSessionEngine {
       this.stage = 'NEGOTIATE_C2';
       this.facts.counters_made = 2;
       this.facts.target_counter_total = ev.counter_2_total;
-      this.facts.last_counter_sent = ev.counter_2_total;
+      this.facts.last_counter_sent = ev.below_cap_floor_gap ? null : ev.counter_2_total;
       this.pendingSilenceBanner = 'CHUP RAHO — broker ko bolne do (count to 7)';
       const prefix = combinedPrefixes.length ? `${combinedPrefixes.join(' ')} ` : '';
 
@@ -5843,12 +6365,18 @@ export class CallSessionEngine {
       // Final reconciliation: carrier evidence + a think-on-it / send-info /
       // call-back ending anywhere in the call means this WAS a carrier-sales
       // call, whatever mode an invented lane or screening question left behind.
-      this.captureEquipmentList(fullEx);
-      const carrierEvidence =
+      if (!this.fleetCorrectionApplied) this.captureEquipmentList(fullEx);
+      const protectedNonCarrier = Boolean(
+        ((this.facts.origin_market && this.facts.destination_market && (this.facts.broker_offer_total || this.facts.agreed_rate_total)) ||
+          ((this.initialCallMode === 'PROBLEM' || this.initialCallMode === 'EMERGENCY') &&
+            (this.facts.problem_kind || this.facts.report_problem_kind || this.facts.report_emergency_kind))) &&
+          !this.facts.carrier_trucks_count && !this.facts.carrier_trial_agreed
+      );
+      const carrierEvidence = !protectedNonCarrier && (
         this.facts.call_mode === 'CARRIER_SALES' ||
         this.sawCarrierSalesSignal ||
         this.hasCarrierSalesSignal(fullEx, joinedBrokerSpeech) ||
-        Boolean(this.facts.carrier_fee_discussed || this.facts.carrier_trucks_count || this.facts.carrier_send_info_requested);
+        Boolean(this.facts.carrier_fee_discussed || this.facts.carrier_trucks_count || this.facts.carrier_send_info_requested));
       const endingFromTranscript = this.carrierEndingIn(fullEx, joinedBrokerSpeech);
       if (carrierEvidence && endingFromTranscript && !this.facts.carrier_trial_agreed) {
         this.carrierEnding = endingFromTranscript;
@@ -5864,7 +6392,7 @@ export class CallSessionEngine {
       if (!this.nameCorrectionApplied && fullEx.broker_name && this.isPlausiblePersonName(fullEx.broker_name) && (!this.facts.broker_name || (!this.facts.broker_name.includes(' ') && fullEx.broker_name.includes(' ') && fullEx.broker_name.split(' ').includes(this.facts.broker_name)))) {
         this.facts.broker_name = fullEx.broker_name;
       }
-      if (!this.facts.broker_company && fullEx.broker_company) {
+      if (!this.facts.broker_company && fullEx.broker_company && !/\b(?:tire is fine|receiver in|seal mismatch|false alarm)\b/i.test(fullEx.broker_company)) {
         this.facts.broker_company = fullEx.broker_company;
       }
       // Split/correction reconciliation: explicit company correction and
@@ -5975,6 +6503,19 @@ export class CallSessionEngine {
             new Set([...(this.facts.carrier_preferences || []), ...fullEx.carrier_preferences_found])
           );
         }
+        // Correction last-wins: joined transcript re-adds superseded
+        // generic minimum / deadhead values; keep only the last each.
+        {
+          const prefs = this.facts.carrier_preferences || [];
+          const joinedPrefs = this.transcriptLines.join(' ');
+          const minMatches = [...joinedPrefs.matchAll(/minimum\s+\$\s*([0-9]+\.[0-9]{2})/gi)];
+          const dhMatches = [...joinedPrefs.matchAll(/deadhead\s+(?:under|limit|max(?:imum)?)\s+(\d+)\s*miles?/gi)];
+          const lastMin = minMatches.length ? `Minimum $${minMatches[minMatches.length - 1][1]}/mi` : [...prefs].reverse().find((x) => /^Minimum \$[0-9.]+\/mi$/.test(x));
+          const lastDh = dhMatches.length ? `Deadhead limit ${dhMatches[dhMatches.length - 1][1]} mi` : [...prefs].reverse().find((x) => /^Deadhead limit/.test(x));
+          this.facts.carrier_preferences = prefs.filter((x) =>
+            (!/^Minimum \$[0-9.]+\/mi$/.test(x) || x === lastMin) &&
+            (!/^Deadhead limit/.test(x) || x === lastDh));
+        }
         {
           const positive = findPositivePlaces(joinedBrokerSpeech);
           if (positive.length > 0 && this.facts.carrier_preferences) {
@@ -6042,8 +6583,15 @@ export class CallSessionEngine {
           this.facts.delivery_tz_label = fullEx.delivery_tz_explicit.label;
         }
         if (this.facts.call_mode === 'PROBLEM' || this.facts.call_mode === 'EMERGENCY') {
+          const resolvedIdx = Math.max(joinedBrokerSpeech.toLowerCase().lastIndexOf('rolling again'), joinedBrokerSpeech.toLowerCase().lastIndexOf('all fixed'));
+          const newNear = resolvedIdx >= 0 ? joinedBrokerSpeech.slice(resolvedIdx).match(/\bnear\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+(Texas|Oklahoma|Kansas|New Mexico|Arizona|Colorado)\b/) : null;
+          if (newNear && /\bnew problem\b/i.test(joinedBrokerSpeech.slice(resolvedIdx))) {
+            this.facts.problem_location = `${newNear[1]}, ${newNear[2]}`;
+          }
+          const deliveryCityFinal = /\bdeliver(?:y|ing)?\b[^.!?]{0,60}\b(?:in|at|to)\s+([A-Z][a-z]+)/i.exec(joinedBrokerSpeech)?.[1];
           if (
-            fullEx.location_mention &&
+            fullEx.location_mention && !newNear &&
+            !(deliveryCityFinal && fullEx.location_mention.toLowerCase().startsWith(deliveryCityFinal.toLowerCase()) && this.facts.problem_location && !this.facts.problem_location.toLowerCase().startsWith(deliveryCityFinal.toLowerCase())) &&
             problemLocationScore(fullEx.location_mention) >=
               problemLocationScore(this.facts.problem_location || '')
           ) {
@@ -6111,7 +6659,7 @@ export class CallSessionEngine {
         this.facts.delivery_time_us = `${delDual.us}${destCity}`;
       }
       // Reconcile any missed accessorials structurally (never in carrier sales)
-      for (const line of this.facts.call_mode === 'CARRIER_SALES' ? [] : this.transcriptLines) {
+      for (const line of this.facts.call_mode === 'CARRIER_SALES' ? [] : [...this.transcriptLines, `Broker: ${joinedBrokerSpeech}`]) {
         const plain = line.replace(/^Broker:\s*/i, '');
         const structured = extractStructuredAccessorialNotes(plain);
         for (const note of structured) {
@@ -6179,6 +6727,31 @@ export class CallSessionEngine {
               : 'Police: state trooper on scene'
           );
         }
+        const storageAmt = joined.match(/\bstorage\b[^.!?]{0,30}?\$\s?([0-9][0-9,]*)\s*(?:a|per)?\s*(day|daily)?/i) ||
+          joined.match(/\$\s?([0-9][0-9,]*)\s*(?:a|per)\s*day\b[^.!?]{0,30}?\bstorage\b/i);
+        if (storageAmt) addNote(`Storage: $${storageAmt[1]} per day`);
+        if (/\b(?:cargo|load|freight)\s+damage\b|\bdamaged\s+(?:cargo|load|freight|boxes|pallets)\b/i.test(joined) &&
+            !/\bno\s+(?:cargo\s+)?damage\b|\bdelivered fine\b/i.test(joined)) {
+          this.facts.cargo_damage_noted = true;
+          addNote('Cargo damage noted — BOL notation and photos needed');
+        } else if (/\bno\s+(?:cargo\s+)?damage\b/i.test(joined)) {
+          this.facts.cargo_damage_noted = false;
+          addNote('Cargo: no damage reported');
+        }
+        const probTimeM = joined.match(/\b(?:broke down|breakdown|accident|happened|stopped|went down)\b[^.!?]{0,30}?\bat\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/i);
+        if (probTimeM && !this.facts.problem_time_us) {
+          const dual = formatUsAndPktTimes(probTimeM[1], this.facts.pickup_tz_iana || 'America/Chicago', this.facts.pickup_tz_label || 'CT', this.startedAt, 'Asia/Karachi');
+          this.facts.problem_time_us = dual.us;
+          this.facts.problem_time_pkt = dual.pkt;
+        }
+        const cbM = joined.match(/\bcall\s+(?:me\s+)?back\s+in\s+(\d+|five|ten|fifteen|twenty|thirty)\s*(?:minutes?|mins?)\b/i);
+        if (cbM) {
+          const words: Record<string, number> = { five: 5, ten: 10, fifteen: 15, twenty: 20, thirty: 30 };
+          const n = /^\d+$/.test(cbM[1]) ? Number(cbM[1]) : words[cbM[1].toLowerCase()];
+          if (n) this.facts.next_update_time = `In ${n} minutes`;
+        } else if (/\bcall\s+(?:me\s+)?back\s+tomorrow\s+morning\b/i.test(joined)) {
+          this.facts.next_update_time = 'Tomorrow morning';
+        }
         const cadenceM = joined.match(
           /\bupdat\w*\b[^.!?\n]{0,50}?\bevery\s+(\d+|fifteen|twenty|thirty|forty|forty[-\s]five|sixty)\s+minutes?\b/i
         );
@@ -6209,9 +6782,11 @@ export class CallSessionEngine {
             if (this.isOptOutText(sentence)) {
               this.carrierOptedOut = true;
               this.facts.followup_opted_out = true;
+              this.optOutReversed = false;
             } else if (this.carrierOptedOut && this.isOptOutRevokeText(sentence)) {
               this.carrierOptedOut = false;
               this.facts.followup_opted_out = false;
+              this.optOutReversed = true;
             }
             if (
               /\b(?:load is open again|open again|back on the board|available again)\b/i.test(sentence) ||
@@ -6234,8 +6809,12 @@ export class CallSessionEngine {
               invalidatedInScan = false;
               if (/\b(?:accept(?:ed|s)?\s+(?:your|the)\s+counter|counter works)\b/i.test(sentence)) {
                 scanAgreed = this.facts.last_counter_sent ?? this.facts.target_counter_total ?? scanAgreed;
-              } else if (sentenceEx.total_rate) {
+              } else if (sentenceEx.total_rate && !(/\b(?:confirming|correct|read[- ]?back|just to confirm)\b/i.test(sentence) && scanAgreed !== null && sentenceEx.total_rate < scanAgreed)) {
                 scanAgreed = sentenceEx.total_rate;
+              }
+              if (sentenceEx.origin && sentenceEx.destination && sentenceEx.total_rate && sentenceEx.loaded_miles) {
+                this.loadCovered = false;
+                invalidatedInScan = false;
               }
             } else if (acc === 'conditional') {
               scanConditional = true;
@@ -6266,6 +6845,10 @@ export class CallSessionEngine {
               scanConditional = false;
               invalidatedInScan = true;
               sawDealSentence = true;
+            }
+            if (sentenceEx.origin && sentenceEx.destination && sentenceEx.total_rate && sentenceEx.loaded_miles && this.loadCovered) {
+              this.loadCovered = false;
+              invalidatedInScan = false;
             }
             prevSentenceConditionalFragment =
               /\b(?:if|subject to|pending|once|when)\s*$/i.test(sentence.trim());
@@ -6426,7 +7009,11 @@ export class CallSessionEngine {
             this.facts.carrier_send_info_requested ||
             this.facts.callback_requested_text
         );
-        if (this.facts.followup_opted_out) {
+        if (this.carrierNotFitReason) {
+          outcome = 'NOT_FIT';
+        } else if (this.carrierNoAnswerReason) {
+          outcome = 'NO_ANSWER';
+        } else if (this.facts.followup_opted_out) {
           outcome = 'NOT_FIT';
         } else if (this.facts.carrier_trial_agreed && !this.carrierEnding) {
           // Explicit hard commit supersedes any earlier deferred marker
@@ -6483,6 +7070,18 @@ export class CallSessionEngine {
                         : `Booking at $${rateLabel} pending: ${gate.reasons.join(', ')}`;
           this.facts.callback_requested_text = pendingText;
           this.facts.callback_due_text = pendingText;
+        } else if (this.optOutReversed && !this.carrierOptedOut) {
+          // Broker opted out, then explicitly reversed it: warm again.
+          // CALLBACK (follow up on the open load), never WALKED_AWAY.
+          outcome = 'CALLBACK';
+          if (!this.facts.callback_requested_text) {
+            const lane =
+              this.facts.origin_text && this.facts.destination_text
+                ? `${this.facts.origin_text} to ${this.facts.destination_text}`
+                : 'the open load';
+            this.facts.callback_requested_text = `Follow up with broker on ${lane} — opt-out reversed, keep warm`;
+            this.facts.callback_due_text = 'tomorrow';
+          }
         } else if (this.stage === 'CALLBACK' || this.stage === 'MC_VERIFICATION') {
           outcome = 'CALLBACK';
         } else if (this.transcriptLines.length === 0) {
@@ -6556,6 +7155,18 @@ export class CallSessionEngine {
           report.carrier_report.send_info_requested = Boolean(this.facts.carrier_send_info_requested);
         }
       }
+    }
+    if (this.carrierChannel && (outcome === 'SEND_INFO' || outcome === 'CALLBACK')) {
+      report.next_action = `Send Gohar Dispatch info & agreement via ${this.carrierChannel}${this.carrierNoCall ? ' — do not call carrier' : ''}`;
+      if (report.carrier_report) report.carrier_report.next_step = report.next_action;
+    }
+    if (this.carrierNotFitReason && outcome === 'NOT_FIT') {
+      report.next_action = this.carrierNotFitReason;
+      if (report.carrier_report) report.carrier_report.next_step = report.next_action;
+    }
+    if (this.carrierNoAnswerReason && outcome === 'NO_ANSWER') {
+      report.next_action = this.carrierNoAnswerReason;
+      if (report.carrier_report) report.carrier_report.next_step = report.next_action;
     }
     if (outcome === 'NOT_FIT' && (this.carrierOptedOut || this.facts.followup_opted_out)) {
       report.next_action = 'Do not call again — carrier opted out';

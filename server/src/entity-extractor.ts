@@ -64,12 +64,12 @@ export function isOptOutText(text: string): boolean {
   // Channel-limited preference with an email alternative is not a full
   // opt-out unless a hard phrase (never/no more/stop/list) is also present.
   const emailOnlyPreference =
-    /\b(?:don'?t|do\s+not|no)\s+calls?\b[^.!?]{0,40}\bemail\b|\bemail\s+only\b|\bonly\s+(?:by\s+)?email\b/i.test(t);
+    /\b(?:don'?t|do\s+not|no|stop)\s+(?:calls?|calling)\b[^.!?]{0,60}\bemail\b|\bemail\s+only\b|\bonly\s+(?:by\s+)?email\b|\bbut\s+(?:you\s+can\s+)?email\s+me\b/i.test(t);
   for (const re of OPT_OUT_PATTERNS) {
     const global = new RegExp(re.source, 'gi');
     for (const m of t.matchAll(global)) {
       if (optOutMatchIsNegated(t, m.index ?? 0)) continue;
-      if (emailOnlyPreference && /\b(?:do\s+not|don'?t)\s+(?:contact|call\s+(?:me\s+)?back)\b/i.test(m[0])) continue;
+      if (emailOnlyPreference && /\b(?:do\s+not|don'?t|stop)\s+(?:contact|calling|call\s+(?:me\s+)?back)\b/i.test(m[0])) continue;
       return true;
     }
   }
@@ -83,6 +83,8 @@ export function isOptOutRevokeText(text: string): boolean {
   // free-load/trial curiosity, send-agreement-to-try) revokes an opt-out.
   // A bare send-info with none of these still does not.
   if (/\b(?:hold\s+on|wait|actually|hang\s+on)\b[^.!?]{0,80}\b(?:dispatcher\s+(?:just\s+)?quit|free\s+(?:first\s+)?load|try\s+(?:it|the|one)|send\s+(?:me\s+)?(?:the\s+)?agreement|tell\s+me|what\s+was\s+that)\b/i.test(t)) return true;
+  // Reversal by question: "Wait, actually how much do you charge again?"
+  if (/\b(?:hold\s+on|wait|actually|hang\s+on|sorry)\b[^.!?]{0,60}\b(?:how\s+much\s+do\s+you\s+charge|what\s+do\s+you\s+charge|your\s+fee|how\s+does\s+(?:it|this)\s+work|tell\s+me\s+more)\b/i.test(t)) return true;
   if (/\b(?:my\s+)?dispatcher\s+(?:just\s+)?quit\b/i.test(t)) return true;
   if (/\b(?:send\s+(?:me\s+)?(?:the\s+)?agreement|send\s+it)\b[^.!?]{0,60}\b(?:try|free|start|trial)\b|\b(?:want|wanna|like)\s+to\s+try\b[^.!?]{0,40}\b(?:free|load|trial|it)\b|\btry\s+the\s+free\s+(?:first\s+)?load\b/i.test(t)) return true;
   if (/\b(?:what\s+was\s+that|tell\s+me\s+about|explain)\b[^.!?]{0,40}\bfree\s+(?:first\s+)?load\b/i.test(t)) return true;
@@ -104,6 +106,10 @@ export interface ExtractedEntities {
   equipment?: EquipmentKey;
   equipment_list?: Array<{ equipment: string; count?: number }>;
   total_rate?: number;
+  /** Broker quoted a RANGE ("$700 to $800", "between seven hundred and
+   *  eight hundred"), not a firm rate. total_rate keeps the low end as
+   *  the working figure; the SAY must ask for the exact firm number. */
+  rate_range?: { lo: number; hi: number };
   rate_per_mile_hint?: number;
   loaded_miles?: number;
   deadhead_miles?: number;
@@ -882,6 +888,26 @@ export function resolveDateTimeDetails(
   referencePickupEpochMs?: number
 ): ResolvedDateTimeInfo | null {
   let normTime = normalizeSpokenTimes(timeStr);
+  // Explicit calendar date: "December 22", "Dec 22nd", "12/22",
+  // "January 5", or bare ordinal "on the 22nd" (next occurrence).
+  // Strip it before clock parsing so the day number is never the hour.
+  let explicitDate: { mo: number; d: number } | null = null;
+  {
+    const MONTHS: Record<string, number> = { january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3, april: 4, apr: 4, may: 5, june: 6, jun: 6, july: 7, jul: 7, august: 8, aug: 8, september: 9, sep: 9, sept: 9, october: 10, oct: 10, november: 11, nov: 11, december: 12, dec: 12 };
+    const md = normTime.match(/\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b/i);
+    const slash = normTime.match(/\b(1[0-2]|0?[1-9])\s*\/\s*([12]\d|3[01]|0?[1-9])(?:\s*\/\s*\d{2,4})?\b/);
+    const ordinal = normTime.match(/\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b/i);
+    if (md) {
+      explicitDate = { mo: MONTHS[md[1].toLowerCase()], d: Number(md[2]) };
+      normTime = normTime.replace(md[0], ' ');
+    } else if (slash) {
+      explicitDate = { mo: Number(slash[1]), d: Number(slash[2]) };
+      normTime = normTime.replace(slash[0], ' ');
+    } else if (ordinal) {
+      explicitDate = { mo: 0, d: Number(ordinal[1]) };
+      normTime = normTime.replace(ordinal[0], ' ');
+    }
+  }
   if (!/\d{1,2}(?::\d{2})?\s*(?:am|pm)/i.test(normTime)) {
     if (/\b(?:morning)\b/i.test(normTime)) normTime += /\bthis morning\b/i.test(normTime) ? ' 9 AM' : ' 8 AM';
     else if (/\bafternoon\b/i.test(normTime)) normTime += ' 2 PM';
@@ -962,6 +988,28 @@ export function resolveDateTimeDetails(
   // Handle "tonight at midnight" / "deliver tomorrow at midnight" as end-of-day (00:00 of following day)
   if (/\bmidnight\b/i.test(timeStr) && hour === 0 && min === 0) {
     dayOffset += 1;
+  }
+  // "tonight 12 AM" (midnight already normalized away) is tonight's
+  // END: never a past midnight at the start of today.
+  if (/\btonight\b/i.test(timeStr) && hour === 0 && min === 0 && dayOffset === 0) {
+    dayOffset = 1;
+  }
+  if (explicitDate) {
+    // Next occurrence of the explicit date from the US-zone today.
+    let y = baseYear;
+    let mo = explicitDate.mo || baseMonth;
+    const d = explicitDate.d;
+    const candidate = Date.UTC(y, mo - 1, d);
+    const today = Date.UTC(baseYear, baseMonth - 1, baseDay);
+    if (explicitDate.mo === 0) {
+      if (d < baseDay) { mo += 1; if (mo > 12) { mo = 1; y += 1; } }
+    } else if (candidate < today) {
+      y += 1;
+    }
+    baseYear = y;
+    baseMonth = mo;
+    baseDay = d;
+    dayOffset = /\bmidnight\b/i.test(timeStr) && hour === 0 ? 1 : 0;
   }
 
   let targetCal = new Date(Date.UTC(baseYear, baseMonth - 1, baseDay + dayOffset, 12, 0, 0));
@@ -1308,7 +1356,7 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
           : parseSpokenEnglishNumber(minM[1]) || 90;
         afterStr = ` after ${mins} min`;
       }
-      for (const hrM of clause.matchAll(/\bafter\s+(\d+(?:\.\d+)?|one|two|three|four)\s*(hours?|hrs?)\b/gi)) {
+      for (const hrM of clause.matchAll(/\bafter\s+(\d+(?:\.\d+)?|one|two|three|four)\s*(?:free\s+)?(hours?|hrs?)\b/gi)) {
         if ((hrM.index ?? 0) < afterIdx) continue;
         afterIdx = hrM.index ?? 0;
         const hrs = /^\d/.test(hrM[1])
@@ -1353,13 +1401,28 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
     for (const { before, clause } of lumpClauses) {
       // Inversion guard: "lumper is on the driver / we do not reimburse"
       // is a downgrade, never "broker reimbursed".
+      // "included in the rate / out of the $700" = on the driver, and
+      // the rate figure in that phrase is NOT the lumper amount.
+      const includedInRate =
+        /\b(?:included\s+in\s+(?:the\s+)?(?:rate|pay)|out\s+of\s+(?:the\s+)?(?:rate|\$?\s*\d)|comes?\s+out\s+of\s+(?:the\s+)?rate|already\s+in\s+(?:the\s+)?rate)\b/i.test(clause);
+      const reimbursePositive =
+        /\b(?:we|broker|customer|shipper|they)\s+(?:will\s+)?reimburse\b|\breimburse\w*\s+(?:it\s+)?(?:with|on|against)\s+(?:the\s+)?receipt\b|\breimbursed\s+with\s+(?:the\s+)?receipt\b/i.test(clause);
       const onDriver =
-        isNonePaid(before, clause) ||
-        /\b(?:on (?:the )?driver|driver pays|driver'?s (?:cost|expense)|(?:do not|don'?t|does not|doesn'?t|never|not)\s+(?:reimburse|cover|pay)|no reimbursement|not reimbursed)\b/i.test(clause) ||
-        /\b(?:do not|don'?t|never)\s+reimburse\b/i.test(`${before} lumper ${clause}`);
-      const amt = parseRateAmt(clause, 20, 800);
+        !reimbursePositive &&
+        (isNonePaid(before, clause) ||
+          includedInRate ||
+          /\b(?:on (?:the )?driver|driver pays|driver'?s (?:cost|expense)|(?:do not|don'?t|does not|doesn'?t|never|not)\s+(?:reimburse|cover|pay)|no reimbursement|not reimbursed)\b/i.test(clause) ||
+          /\b(?:do not|don'?t|never)\s+reimburse\b/i.test(`${before} lumper ${clause}`));
+      const amtClause = includedInRate
+        ? clause.replace(/\b(?:out\s+of|included\s+in)\b[^.!?]*$/i, ' ')
+        : clause;
+      const amt = parseRateAmt(amtClause, 20, 800);
       if (onDriver) {
-        best = amt ? `Lumper: $${amt} on driver — not reimbursed` : 'Lumper: On driver — not reimbursed';
+        best = includedInRate
+          ? 'Lumper: Included in rate — on driver, not reimbursed'
+          : amt ? `Lumper: $${amt} on driver — not reimbursed` : 'Lumper: On driver — not reimbursed';
+      } else if (amt && reimbursePositive) {
+        best = `Lumper: $${amt} broker reimbursed with receipt`;
       } else if (amt) {
         best = `Lumper: $${amt}`;
       } else if (/\b(?:reimburs\w*|receipt|covered|paid by (?:the )?broker|broker pays)\b/i.test(clause)) {
@@ -1379,6 +1442,14 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
       if (isNonePaid(before, clause)) {
         best = 'TONU: None paid';
         continue;
+      }
+      // Percent-of-rate TONU is a percent, never a $50 flat amount.
+      const pct = clause.match(/\b(\d{1,3})\s*(?:percent|%|per\s+cent)\b/i) ||
+        clause.match(/\b(fifty|forty|twenty[- ]five|seventy[- ]five|one\s+hundred|hundred)\s+(?:percent|per\s+cent)\b/i);
+      if (pct) {
+        const words: Record<string, number> = { fifty: 50, forty: 40, 'twenty five': 25, 'twenty-five': 25, 'seventy five': 75, 'seventy-five': 75, 'one hundred': 100, hundred: 100 };
+        const v = /^\d+$/.test(pct[1]) ? Number(pct[1]) : words[pct[1].toLowerCase()];
+        if (v) { best = `TONU: ${v}% of rate`; continue; }
       }
       const amt = parseRateAmt(clause, 25, 600);
       if (amt) best = `TONU: $${amt}`;
@@ -1467,7 +1538,14 @@ export class EntityExtractor {
   }
 
   extract(rawText: string): ExtractedEntities {
-    const text = normalizeSpokenTimes(normalizeSttMishears(rawText));
+    // Pickup/delivery window: keep the START of the window with its day
+    // ("tomorrow between 8 AM and noon" = tomorrow 8 AM window, never
+    // today noon; "Monday between 6 and 10 AM" = Monday 6 AM window).
+    const windowNorm = (rawText || '').replace(
+      /\bbetween\s+(\d{1,2}(?::\d{2})?)\s*(am|pm)?\s+and\s+(?:\d{1,2}(?::\d{2})?\s*(am|pm)?|noon|midnight)\b/gi,
+      (_m, start, startAp, endAp) => `${start} ${startAp || endAp || 'AM'} window`
+    );
+    const text = normalizeSpokenTimes(normalizeSttMishears(windowNorm));
     const lower = text.toLowerCase();
     const out: ExtractedEntities = {
       is_correction: /\b(no,|no wait|no weight|actually|sorry|correction|my bad|make it|make that|i mean|not\s+\$?\d+|it'?s\s+actually)\b/i.test(text) || /\b(?:wait|hold on),?\s*(?:a\s+|an\s+)?(?:reefer|dry van|flatbed|step deck)\b/i.test(text) || /\bnot\s+(?:a\s+|an\s+)?(?:reefer|dry van|flatbed|step deck)\b/i.test(text) || /^\s*(?:wait,?\s*)?not\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\s*,\s*[A-Z][a-z]+/i.test(text),
@@ -1541,12 +1619,20 @@ export class EntityExtractor {
       const LENGTH_WORD =
         '(?:(?:53|fifty[-\\s]?three|48|forty[-\\s]?eight|40|forty|26|twenty[-\\s]?six)[-\\s]?(?:foot|feet|ft|\')\\s+)?';
       const equipRe = new RegExp(
-        `(?:\\b(${COUNT_WORD})\\s+)?${LENGTH_WORD}\\b(temperature[-\\s]controlled|temp[-\\s]controlled|temp\\s+control|refrigerated|reefers?|reverses?|flatbeds?|flat\\s*beds?|step\\s*decks?|stepdacks?|stepdex|conestogas?|curtain[-\\s]sides?(?:\\s+vans?)?|hot\\s*shots?|rgns?|lowboys?|car\\s+haulers?|hopper(?:\\s+bottoms?)?|tankers?|power\\s+only(?:\\s+units?)?|sprinter(?:\\s+vans?|\\s+trucks?)?|box\\s+trucks?|straight\\s+trucks?|dry\\s*vans?|vans?)\\b(?:\\s+(?:trailers?|trucks?|units?))?`,
+        `(?:\\b(${COUNT_WORD})\\s+)?${LENGTH_WORD}\\b(temperature[-\\s]controlled|temp[-\\s]controlled|temp\\s+control|refrigerated|reefers?(?:\\s+vans?)?|reverses?|stretch\\s+flatbeds?|flatbeds?|flat\\s*beds?|double[-\\s]drops?(?:\\s+trailers?)?|step\\s*decks?|stepdacks?|stepdex|conestogas?|curtainsides?(?:\\s+(?:vans?|trailers?))?|curtain[-\\s]sides?(?:\\s+vans?)?|hot\\s*shots?|rgns?|lowboys?|car\\s+haulers?|hopper(?:\\s+bottoms?)?|pneumatic(?:\\s+tankers?)?|tankers?|dump(?:\\s+trucks?|\\s+trailers?)?|power\\s+only(?:\\s+units?)?|sprinter(?:\\s+vans?|\\s+trucks?)?|box\\s+trucks?|straight\\s+trucks?|dry\\s*vans?|vans?)\\b(?:\\s+(?:trailers?|trucks?|units?))?`,
         'gi'
       );
       const keyOf = (noun: string): string =>
-        /temperature|temp|refrigerated|reefer|reverse/.test(noun)
-          ? 'reefer'
+        /stretch/.test(noun)
+          ? 'stretch_flatbed'
+          : /double/.test(noun)
+            ? 'double_drop'
+            : /pneumatic/.test(noun)
+              ? 'pneumatic_tanker'
+              : /^dump/.test(noun)
+                ? 'dump_truck'
+                : /temperature|temp|refrigerated|reefer|reverse/.test(noun)
+                  ? 'reefer'
           : /sprinter/.test(noun)
             ? 'sprinter_van'
             : /box\s+truck/.test(noun)
@@ -1712,7 +1798,7 @@ export class EntityExtractor {
         if (!firstEnum) {
           if (key === 'reefer') firstEnum = 'reefer';
           else if (key === 'dry_van') firstEnum = 'dry_van';
-          else if (['flatbed', 'step_deck', 'conestoga', 'hotshot', 'curtain_side', 'rgn', 'lowboy', 'car_hauler'].includes(key)) firstEnum = 'flatbed';
+          else if (['flatbed', 'step_deck', 'conestoga', 'hotshot', 'curtain_side', 'rgn', 'lowboy', 'car_hauler', 'stretch_flatbed', 'double_drop'].includes(key)) firstEnum = 'flatbed';
         }
       }
       // "power only, two tractors, plus one box truck": tractor count is
@@ -1756,7 +1842,7 @@ export class EntityExtractor {
       'group', 'partners', 'supply', 'services', 'reefers', 'flatbeds', 'vans',
       'is', 'am', 'are', 'was', 'this', 'that', 'the', 'hi', 'hey', 'hello', 'name',
       // Imperative/pronoun fragments are never a name ("Keep it at minus ten degrees").
-      'correction','not','it', 'keep', 'keeping', 'set', 'setting', 'run', 'running', 'hold', 'holding',
+      'correction','not','it', "it's", 'its', 'keep', 'keeping', 'set', 'setting', 'run', 'running', 'hold', 'holding',
       'make', 'making', 'put', 'leave', 'leaving', 'minus', 'plus', 'degree', 'degrees',
       'send','sending','call','calling','think','thinking','details','detail','tonight','tomorrow','actually','wait','sorry','plain','simple','hear','listen',
       // Imperative adjective phrases are never a name: "Be honest with me" (Test 31).
@@ -1764,6 +1850,10 @@ export class EntityExtractor {
     ]);
     const titleName = (raw: string): string | null => {
       const words = raw.trim().replace(/,/g, ' ').split(/\s+/).filter(Boolean);
+      // "It's Carla" / "This is Carla" fragments: the pronoun is never
+      // part of the name (problem-mode "It's Carla with Blue Mesa
+      // Freight" stored the name as "It's Carla").
+      while (words.length > 1 && /^(?:it'?s|this|that)$/i.test(words[0])) words.shift();
       while (words.length > 1 && /^(?:here|over|calling|speaking)$/i.test(words[words.length - 1])) {
         words.pop();
       }
@@ -2055,7 +2145,7 @@ export class EntityExtractor {
     if (!out.broker_company) {
       for (const bareCo of text.matchAll(
         new RegExp(
-          `(?:^|[.!?]\\s+|,\\s*)(?![Ww]ith\\b|[Ff]rom\\b)([A-Z][A-Za-z0-9&'-]+(?:\\s+(?![Ww]ith\\b|[Ff]rom\\b|[Aa]t\\b)[A-Za-z0-9&'-]+){0,3}?\\s+(?:heavy\\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|${CO_NAME_TAIL}))(?=\\s*(?:[.,!?]|$|\\bout\\s+of\\b|\\bbased\\b))`,
+          `(?:^|[.!?]\\s+|,\\s*)(?![Ww]ith\\b|[Ff]rom\\b)([A-Z][A-Za-z0-9&'-]+(?:\\s+(?![Ww]ith\\b|[Ff]rom\\b|[Aa]t\\b)[A-Za-z0-9&'-]+){0,3}?\\s+(?:heavy\\s+haul|haul|hauling|logistics|freight|transport(?:ation)?|trucking|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|${CO_NAME_TAIL}))(?=\\s*(?:[.,!?]|$|\\bout\\s+of\\b|\\bbased\\b|\\bhere\\b|\\bspeaking\\b|\\bcalling\\b))`,
           'gi'
         )
       )) {
@@ -2067,6 +2157,41 @@ export class EntityExtractor {
           .map((w, i) => (i > 0 && /^and$/i.test(w) ? 'and' : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()))
           .join(' ');
         break;
+      }
+    }
+
+    // Company-first intros (problem mode especially): "Blue Mesa
+    // Freight, Carla Mendez speaking." / "Phoenix Freight Lines, Ray
+    // Sandoval here." / "Phoenix Freight Lines here, this is Ray
+    // Sandoval." — company AND name, neither field left blank/garbage.
+    // Also "the driver for Santos Transport" / "driver with X here".
+    {
+      const coFirst = text.match(
+        new RegExp(
+          `(?:^|[.!?]\\s+)([A-Z][A-Za-z0-9&'-]+(?:\\s+[A-Za-z0-9&'-]+){0,3}?\\s+(?:logistics|freight|transport(?:ation)?|trucking|hauling|lines|carriers?|express|group)(?:\\s+(?:lines|group))?)\\s*(?:,|\\s+here\\b)\\s*(?:this is\\s+)?([A-Z][a-z]{1,15}(?:\\s+[A-Z][a-z]{1,15})?)\\s+(?:speaking|here|calling)\\b`,
+          'i'
+        )
+      );
+      if (coFirst && isValidCompany(coFirst[1])) {
+        if (!out.broker_company) out.broker_company = coFirst[1].trim();
+        if (!out.broker_name) mergeName(coFirst[2].trim());
+      }
+      if (!out.broker_company) {
+        const driverFor = text.match(
+          new RegExp(
+            `\\bdriver\\s+(?:for|with|from)\\s+((?:${CO_WORD}\\s+){0,3}${CO_SUFFIX_PATTERN})\\b`,
+            'i'
+          )
+        );
+        if (driverFor && isValidCompany(driverFor[1])) {
+          out.broker_company = driverFor[1].trim();
+        }
+      }
+      if (!out.broker_name) {
+        const nameSpeaking = text.match(
+          /(?:^|[.!?]\s+|,\s*)([A-Z][a-z]{1,15}\s+[A-Z][a-z]{1,15})\s+(?:speaking|here)\b/
+        );
+        if (nameSpeaking) mergeName(nameSpeaking[1]);
       }
     }
 
@@ -2156,12 +2281,47 @@ export class EntityExtractor {
       for (const m of text.matchAll(/\b(?:no|avoid|stay\s+out\s+of)\s+(?:ca|ny|nyc)\b/gi)) {
         blank(m.index ?? 0, (m.index ?? 0) + m[0].length);
       }
+      // Stop cities are NEVER origin/destination: "Chicago to
+      // Indianapolis, stop in Lafayette" corrupted the lane to
+      // Lafayette -> Chicago, and "Memphis, stops in Little Rock and
+      // Texarkana, final Dallas" made the first stop the destination.
+      // Blank every city named as a stop (first/second/extra stop X,
+      // stop(s) in/at X [and Y]) before the lane scan; the stop count
+      // note is extracted from the raw text elsewhere.
+      const blankStopCities = (spanStart: number, spanText: string) => {
+        for (const f of this.locationEngine.findAllMarketsInText(stripCompanySpans(spanText))) {
+          // Blank from the city mention to the end of its clause piece
+          // (city + state words), bounded so a following final-delivery
+          // city in the same span is never eaten.
+          const tail = spanText.slice(f.index);
+          const piece = tail.match(/^[A-Za-z][A-Za-z]*(?:\s*,\s*|\s+)[A-Za-z][A-Za-z]*(?:\s+[A-Za-z][A-Za-z]*)?/);
+          const len = piece ? Math.min(piece[0].length, tail.length) : 0;
+          if (len > 0) blank(spanStart + f.index, spanStart + f.index + len);
+        }
+      };
+      for (const m of text.matchAll(
+        /\b(?:(?:first|second|third|extra|additional|one|two|three|four|\d+)\s+)?stops?\s+(?:is\s+|are\s+)?(?:in|at)\s+([^.!?\n]{0,90})/gi
+      )) {
+        // "final/last stop in Miami" IS the destination — never blank it.
+        if (/\b(?:final|last)\s+$/i.test(text.slice(Math.max(0, (m.index ?? 0) - 12), m.index ?? 0))) continue;
+        // Only the stop list itself: cut at final-delivery / on-the-way
+        // markers so "stops in X and Y on the way to Dallas" keeps Dallas.
+        const span = m[1].split(/\b(?:final(?:\s+delivery)?|deliver(?:ing|y)?|on\s+the\s+way|then\s+(?:to|deliver)|before)\b/i)[0];
+        const spanStart = (m.index ?? 0) + m[0].indexOf(m[1]);
+        blankStopCities(spanStart, span);
+      }
+      for (const m of text.matchAll(
+        /\b(?:first|second|third|extra|additional)\s+stop\s*,?\s*(?:is\s+)?([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2})/g
+      )) {
+        const spanStart = (m.index ?? 0) + m[0].indexOf(m[1]);
+        blankStopCities(spanStart, m[1]);
+      }
       return chars.join('');
     })();
 
     // 3. Origin & Destination (stop pickSection BEFORE deliver/drop clause; honor "sorry, X" self-correction!)
     const pickSection = laneText.match(
-      /\b(?:pick(?:s|ing)?\s*up|pickup|out\s+of|loading\s+in|origin(?:\s+is)?)\b(?:(?!\b(?:deliver(?:ing|ed|s|y)?|drop(?:ping)?|going\s+(?:over|down)?\s*to|heading\s+to|destination)\b)[^.!?\n]|\.{2,}|\s+(?:sorry|no wait|actually|i mean)[^.!?\n]*)*/i
+      /\b(?:pick(?:s|ing)?\s*up|pickup|out\s+of|loading\s+in|origin(?:\s+is)?)\b(?:(?!\b(?:deliver(?:ing|ed|s|y)?|drop(?:ping)?|going\s+(?:over|down)?\s*to|heading\s+to|destination|(?:final\s+|last\s+|extra\s+)?stops?\s+(?:in|at))\b)[^.!?\n]|\.{2,}|\s+(?:sorry|no wait|actually|i mean)[^.!?\n]*)*/i
     );
     const hasCorrectionMarker = /\b(sorry|no wait|no weight|actually|i mean|correction|make that|not)\b/i;
     if (pickSection) {
@@ -2429,14 +2589,29 @@ export class EntityExtractor {
         if (cue && cue.index !== undefined) {
           const after = text.slice(cue.index + cue[0].length, cue.index + cue[0].length + 64);
           const digit = after.match(/^(\d{1,2},\d{3}|\d{4,5})\b/);
-          if (digit) weightVal = Number(digit[1].replace(/,/g, ''));
+          if (digit) {
+            const unitAfter = after.slice(digit[0].length, digit[0].length + 16);
+            weightVal = /^\s*(?:kg|kgs|kilograms?|kilos?)\b/i.test(unitAfter)
+              ? Math.round(Number(digit[1].replace(/,/g, '')) * 2.20462)
+              : Number(digit[1].replace(/,/g, ''));
+          }
           else {
             const spoken = extractSpokenNumberNear(after.split(/[,;.!?]/)[0], 1000, 80000);
             if (spoken) weightVal = spoken;
           }
         }
       }
-      if (weightVal !== null && weightVal >= 1000 && weightVal <= 80000) {
+      // Tons / kilograms convert to lbs (24 tons = 48,000; 22,000 kg
+      // = 48,502) so overweight hard-refuse sees the real payload.
+      if (weightVal === null) {
+        const tonM = text.match(/\b(\d+(?:\.\d+)?)\s*(?:tons?|tonnes?)\b/i);
+        const kgM = text.match(/\b(\d{1,3}(?:,\d{3})+|\d{3,6})\s*(?:kg|kgs|kilograms?|kilos?)\b/i);
+        if (kgM) weightVal = Math.round(Number(kgM[1].replace(/,/g, '')) * 2.20462);
+        else if (tonM && /\b(?:weight|weighs?|load|freight|cargo|tons?\s+of)\b/i.test(text)) {
+          weightVal = Math.round(Number(tonM[1]) * 2000);
+        }
+      }
+      if (weightVal !== null && weightVal >= 1000 && weightVal <= 90000) {
         out.weight_lbs = weightVal;
       }
     }
@@ -2460,7 +2635,7 @@ export class EntityExtractor {
         const cnt = /^\d+$/.test(stopsM[1]) ? Number(stopsM[1]) : ONES[stopsM[1].toLowerCase()];
         if (cnt && cnt >= 2 && cnt <= 10) {
           const second = text.match(
-            /\bsecond\s+stop\s*,?\s*(?:is\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s*,\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/
+            /\bsecond\s+stop\s*,?\s*(?:is\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s*,?\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/
           );
           notes.push(
             second
@@ -2492,7 +2667,11 @@ export class EntityExtractor {
     // the broker picks the other; never mix the second rate onto it.
     const multiSecondIdx = (() => {
       if (!/\b(?:two|2|three|3)\s+loads?\b|\bfirst\b[^.!?]{0,120}\bsecond\b/i.test(text)) return -1;
-      const m = text.match(/\bsecond\b/i);
+      // "first stop Salina, second stop Hays" is ONE load with stops,
+      // never a two-load pitch.
+      if (/\bfirst\s+stops?\b[^.!?]{0,120}\bsecond\s+stops?\b/i.test(text) &&
+          !/\b(?:two|2|three|3)\s+loads?\b/i.test(text)) return -1;
+      const m = text.match(/\bsecond\b(?!\s+stops?\b)/i);
       return m ? (m.index ?? -1) : -1;
     })();
     if (multiSecondIdx > 0) out.multi_load = true;
@@ -2532,7 +2711,8 @@ export class EntityExtractor {
         }
         const afterAmount = textWithoutAccessorialAmounts.slice(amountIdx + m[1].length, amountIdx + m[1].length + 24);
         if (/^\s*(?:won'?t|will\s+not|doesn'?t|does\s+not)\s+(?:work|fly|cut\s+it)\b/i.test(afterAmount)) continue;
-        if (num >= 350 && num <= 25000 && num !== out.loaded_miles && num !== out.weight_lbs) {
+        if (/^\s*(?:a|per|\/)?\s*(?:week|truck)\b/i.test(afterAmount) || /\b(?:fee|charge)\b[^.!?]{0,24}$/i.test(beforeAmount)) continue;
+        if (num >= 100 && num <= 25000 && num !== out.loaded_miles && num !== out.weight_lbs) {
           if (!latestRateMatch || idx >= latestRateMatch.index) {
             latestRateMatch = { index: idx, val: num };
           }
@@ -2568,6 +2748,76 @@ export class EntityExtractor {
         latestRateMatch = { index: idx, val };
       }
     }
+    // Linehaul + fuel surcharge = all-in total ("$600 linehaul plus
+    // $100 fuel surcharge" is $700, never the $600 linehaul alone).
+    {
+      const lh = text.match(/\$\s*(\d{1,2},\d{3}|\d{3,5})\s*(?:linehaul|line\s+haul)\b[^.!?]{0,48}?\b(?:plus|\+|and)\s*\$\s*(\d{1,3}(?:,\d{3})?|\d{2,4})\s*(?:fuel(?:\s+surcharge)?|fsc)\b/i) ||
+        text.match(/\$\s*(\d{1,3}(?:,\d{3})?|\d{2,4})\s*(?:fuel(?:\s+surcharge)?|fsc)\b[^.!?]{0,48}?\b(?:plus|\+|and)\s*\$\s*(\d{1,2},\d{3}|\d{3,5})\s*(?:linehaul|line\s+haul)\b/i);
+      if (lh) {
+        const total = Number(lh[1].replace(/,/g, '')) + Number(lh[2].replace(/,/g, ''));
+        if (total >= 350 && total <= 25000) {
+          latestRateMatch = { index: lh.index ?? 0, val: total };
+          out.load_notes = Array.from(new Set([...(out.load_notes || []), `Rate: linehaul + fuel surcharge = $${total.toLocaleString()} all-in`]));
+        }
+      }
+      // "a grand and a half" = $1,500; "two grand and a half" = $2,500.
+      const grandHalf = text.match(/\b(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+grand\s+and\s+a\s+half\b/i);
+      if (grandHalf) {
+        const n = /^\d+$/.test(grandHalf[1]) ? Number(grandHalf[1]) : grandHalf[1].toLowerCase() === 'a' || grandHalf[1].toLowerCase() === 'an' ? 1 : ONES[grandHalf[1].toLowerCase()] || 1;
+        latestRateMatch = { index: grandHalf.index ?? 0, val: n * 1000 + 500 };
+      }
+      // Range / up-to is NOT a firm offer: keep the low end as the
+      // working figure and note it, never book/counter off the top.
+      // All spoken shapes count: "$700 to $800", "$700-$800",
+      // "between $700 and $800", "700-800 dollars", "between seven
+      // hundred and eight hundred". Accessorial ranges (detention
+      // $50-$75/hr, TONU $150 to $250) are terms, never the rate.
+      const accRangeContext = (idx: number): boolean =>
+        /\b(?:detention|tonu|lumper|layover|per\s+hour|an\s+hour|\/\s*hr)\b/i.test(
+          text.slice(Math.max(0, idx - 48), idx + 64)
+        );
+      const setRange = (a: number, b: number, idx: number): boolean => {
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        if (lo < 300 || hi > 25000 || lo === hi || accRangeContext(idx)) return false;
+        latestRateMatch = { index: idx, val: lo };
+        out.rate_range = { lo, hi };
+        out.load_notes = Array.from(new Set([...(out.load_notes || []), `Rate range: $${lo.toLocaleString()}-$${hi.toLocaleString()} — not firm, confirm exact rate`]));
+        return true;
+      };
+      const rangeM =
+        text.match(/\$\s*(\d{1,2},\d{3}|\d{3,5})\s*(?:to|-|–|through)\s*\$?\s*(\d{1,2},\d{3}|\d{3,5})\b/i) ||
+        text.match(/\bbetween\s+\$?\s*(\d{1,2},\d{3}|\d{3,5})\s+and\s+\$?\s*(\d{1,2},\d{3}|\d{3,5})\b/i) ||
+        text.match(/\b(\d{1,2},\d{3}|\d{3,5})\s*(?:-|–)\s*(\d{1,2},\d{3}|\d{3,5})\s*(?:dollars|bucks|all[- ]in)\b/i);
+      const upToM = text.match(/\bup\s+to\s+\$\s*(\d{1,2},\d{3}|\d{3,5})\b/i);
+      let rangeSet = false;
+      if (rangeM) {
+        rangeSet = setRange(
+          Number(rangeM[1].replace(/,/g, '')),
+          Number(rangeM[2].replace(/,/g, '')),
+          rangeM.index ?? 0
+        );
+      }
+      if (!rangeSet) {
+        // Spoken range: "between seven hundred and eight hundred",
+        // "seven hundred to eight hundred fifty", "two thousand to
+        // twenty two hundred". Both ends must parse as real money.
+        const spokenRangeM = text.match(
+          /\b(?:between\s+)?((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:\s+(?:hundred|thousand|and|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)){0,5}?)\s+(?:and|to|through)\s+((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:\s+(?:hundred|thousand|and|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)){0,5})\b/i
+        );
+        if (spokenRangeM && /\b(?:between|pays?|paying|rate|offer|dollars|bucks|range)\b/i.test(text.slice(Math.max(0, (spokenRangeM.index ?? 0) - 40), (spokenRangeM.index ?? 0) + spokenRangeM[0].length + 24))) {
+          const a = parseSpokenEnglishNumber(spokenRangeM[1]);
+          const b = parseSpokenEnglishNumber(spokenRangeM[2]);
+          if (a !== null && b !== null) rangeSet = setRange(a, b, spokenRangeM.index ?? 0);
+        }
+      }
+      if (rangeSet) {
+        // range recorded above
+      } else if (upToM) {
+        const hi = Number(upToM[1].replace(/,/g, ''));
+        out.load_notes = Array.from(new Set([...(out.load_notes || []), `Rate: up to $${hi.toLocaleString()} — not firm, confirm exact rate`]));
+      }
+    }
     if (latestRateMatch) {
       out.total_rate = latestRateMatch.val;
     }
@@ -2597,9 +2847,10 @@ export class EntityExtractor {
     // vice versa. Only an unscoped timezone ("8 AM central" on its own, a
     // callback time) falls back to the generic confirmed pickup timezone.
     {
-      const tzTok = '(central|ct|cst|cdt|eastern|et|est|edt|pacific|pt|pst|pdt|mountain|mt|mst|mdt)';
+      const tzTok = '(arizona\\s+time|central|ct|cst|cdt|eastern|et|est|edt|pacific|pt|pst|pdt|mountain|mt|mst|mdt)';
       const tzOf = (token: string): { iana: string; label: string } => {
         const t = token.toLowerCase();
+        if (/^arizona/.test(t)) return { iana: 'America/Phoenix', label: 'MT' };
         if (/^(central|ct|cst|cdt)$/.test(t)) return { iana: 'America/Chicago', label: 'CT' };
         if (/^(eastern|et|est|edt)$/.test(t)) return { iana: 'America/New_York', label: 'ET' };
         if (/^(pacific|pt|pst|pdt)$/.test(t)) return { iana: 'America/Los_Angeles', label: 'PT' };
@@ -2633,7 +2884,7 @@ export class EntityExtractor {
     }
 
     const dayTok =
-      '(?:today|tonight|this\\s+(?:morning|afternoon|evening)|in\\s+(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|a)\\s+(?:days?|week)|(?:\\d+|one|two|three|four|five|six|seven)\\s+days?\\s+from\\s+now|day after(?:\\s+tomorrow)?|tomorrow|tmrw|(?:the\\s+)?(?:next|following)\\s+(?:morning|day)|day\\s+after\\s+pickup|that\\s+same\\s+day|same\\s+day|that\\s+day|(?:(?:this|next)\\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|fcfs)';
+      '(?:(?:january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?|(?:1[0-2]|0?[1-9])\\s*\\/\\s*(?:[12]\\d|3[01]|0?[1-9])(?:\\s*\\/\\s*\\d{2,4})?|(?:the\\s+)?\\d{1,2}(?:st|nd|rd|th)|today|tonight|this\\s+(?:morning|afternoon|evening)|in\\s+(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|a)\\s+(?:days?|week)|(?:\\d+|one|two|three|four|five|six|seven)\\s+days?\\s+from\\s+now|day after(?:\\s+tomorrow)?|tomorrow|tmrw|(?:the\\s+)?(?:next|following)\\s+(?:morning|day)|day\\s+after\\s+pickup|that\\s+same\\s+day|same\\s+day|that\\s+day|(?:(?:this|next)\\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|fcfs)';
     const partOfDayTok = '(?:\\s+(?:morning|afternoon|evening|night))?';
     const timeTok = '(?:\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)|fcfs(?:\\s+\\d+\\s*to\\s*\\d+)?|morning|afternoon|evening|tonight)';
     const normalizeTimeStr = (s: string) =>
@@ -2896,10 +3147,10 @@ export class EntityExtractor {
     if (!out.total_rate && !out.loaded_miles) {
       const STATE_ABBR: Record<string,string> = {alabama:'AL',alaska:'AK',arizona:'AZ',arkansas:'AR',california:'CA',colorado:'CO',connecticut:'CT',delaware:'DE',florida:'FL',georgia:'GA',hawaii:'HI',idaho:'ID',illinois:'IL',indiana:'IN',iowa:'IA',kansas:'KS',kentucky:'KY',louisiana:'LA',maine:'ME',maryland:'MD',massachusetts:'MA',michigan:'MI',minnesota:'MN',mississippi:'MS',missouri:'MO',montana:'MT',nebraska:'NE',nevada:'NV','new hampshire':'NH','new jersey':'NJ','new mexico':'NM','new york':'NY','north carolina':'NC','north dakota':'ND',ohio:'OH',oklahoma:'OK',oregon:'OR',pennsylvania:'PA','rhode island':'RI','south carolina':'SC','south dakota':'SD',tennessee:'TN',texas:'TX',utah:'UT',vermont:'VT',virginia:'VA',washington:'WA','west virginia':'WV',wisconsin:'WI',wyoming:'WY'};
       const stateAlt = Object.keys(STATE_ABBR).sort((a,b)=>b.length-a.length).join('|');
-      const hbRe = new RegExp(`\\b(?:logistics|freight|transport(?:ation)?|trucking|hauling|lines|carriers?|express|group|based|out\\s+of|in)\\s*,?\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z]+){0,2}?)\\s*,?\\s+(${stateAlt})\\b`, 'gi');
+      const hbRe = new RegExp(`\\b(?:logistics|freight|transport(?:ation)?|trucking|hauling|lines|carriers?|express|group|based|out\\s+of|moved\\s+to|relocated\\s+to|in)\\s*,?\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z]+){0,2}?)\\s*,?\\s+(${stateAlt})\\b`, 'gi');
       for (const m of laneText.matchAll(hbRe)) {
         const city = m[1].trim().replace(/^(?:in|based\s+in|out\s+of)\s+/i, '');
-        if (/^(?:the|a|an|based|out|in|no|not|only)$/i.test(city)) continue;
+        if (/^(?:the|a|an|based|out|in|no|not|only)$/i.test(city) || /\b(?:out of|home base|based in)\b/i.test(city)) continue;
         if (US_STATE_NAMES.has(city.toLowerCase())) continue;
         const before = laneText.slice(Math.max(0,(m.index??0)-24), m.index??0);
         if (/\b(?:to|deliver\w*|going|no|avoid|not)\s*$/i.test(before)) continue;
@@ -2908,7 +3159,7 @@ export class EntityExtractor {
         }
       }
     }
-    for (const homeBaseMatch of laneText.matchAll(/\b(?:(?:home\s+base(?:\s+is)?|domiciled(?:\s+in)?|headquartered(?:\s+in)?)\s+|(?:trucks?|vans?|reefers?|flatbeds?|units?|we(?:'re| are)|i(?:'m| am)|based|trucking|transport|freight|lines)\s+(?:out\s+of|based\s+(?:in|out\s+of)|running\s+out\s+of|in)\s+)([A-Z][a-zA-Z.\s]{2,28}?)(?=[.,!?\n]|\s+(?:and|who|what|i\b|we\b)|$)/gi)) {
+    for (const homeBaseMatch of laneText.matchAll(/\b(?:(?:home\s+base(?:\s+is)?|domiciled(?:\s+in)?|headquartered(?:\s+in)?|moved\s+to|relocated\s+to)\s+|(?:trucks?|vans?|reefers?|flatbeds?|units?|we(?:'re| are)|i(?:'m| am)|based|trucking|transport|freight|lines)\s+(?:out\s+of|based\s+(?:in|out\s+of)|running\s+out\s+of|in)\s+)([A-Z][a-zA-Z.\s]{2,28}?)(?=[.,!?\n]|\s+(?:and|who|what|i\b|we\b)|$)/gi)) {
       const rawHb = homeBaseMatch[1].trim().replace(/[,.]$/, '');
       if (/^(?:based|not|only|rolling|shop|total|one|two|three|four|five|right|now|the|a|an|is|are|in|out)\b/i.test(rawHb)) continue;
       const mktHb = this.locationEngine.findMarketInText(rawHb);
@@ -3078,10 +3329,11 @@ export class EntityExtractor {
         // per-mile context: "dry van needs at least two ninety a mile
         // all in, reefer three fifty" also records Reefer $3.50/mi.
         for (const m of text.matchAll(
-          new RegExp(`\\b(dry\\s+van|reefer|flatbed|step\\s+deck|conestoga|hotshot|hopper(?:\\s+bottom)?|tanker)\\s+(?:needs?\\s+|is\\s+)?(${AMOUNT})\\b(?!\\s*(?:trucks?|loads?|miles?|hours?|days?|a\\s+mile|per\\s+mile))`, 'gi')
+          new RegExp(`\\b(dry\\s+van|reefer|flatbed|step\\s+deck|conestoga|hotshot|hopper(?:\\s+bottom)?|tanker)\\s+(?:needs?\\s+(?:at\\s+least\\s+)?|minimum\\s+(?:is\\s+)?|min\\s+(?:is\\s+)?|is\\s+|at\\s+least\\s+)?(${AMOUNT})\\b(?!\\s*(?:trucks?|loads?|miles?|hours?|days?))`, 'gi')
         )) {
           const v2 = parseAmount(m[2]);
-          if (!v2 || v2 < 0.5 || v2 > 20 || v2 === val) continue;
+          if (!v2 || v2 < 0.5 || v2 > 20) continue;
+          void val;
           const label = m[1].replace(/\s+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
           addPref(`Minimum $${v2.toFixed(2)}/mi (${label})`);
         }
@@ -3113,9 +3365,39 @@ export class EntityExtractor {
     }
     if (/\bno[-\s]?touch\b|\bdriver\s+(?:doesn'?t|does\s+not|won'?t)\s+touch\b/i.test(text)) addPref('No-touch freight');
     if (/\b(?:no|not|never)\s+drop\s*(?:and|&|-)\s*hook\b/i.test(text)) addPref('No drop and hook');
+    else if (/\bdrop\s*(?:and|&|-)\s*hook\s+only\b|\bonly\s+drop\s*(?:and|&|-)\s*hook\b/i.test(text)) addPref('Drop and hook only');
     else if (/\bdrop\s*(?:and|&|-)\s*hook\b/i.test(text)) addPref('Drop and hook');
+    if (/\bno\s+live\s+(?:loads?|unloads?)\b/i.test(text)) addPref('No live loads');
+    {
+      const tarpAmt = text.match(/\btarp(?:\s+(?:pay|money|fee))?\b[^.!?]{0,30}?\$\s*(\d{2,4})\b/i) ||
+        text.match(/\$\s*(\d{2,4})\b[^.!?]{0,20}?\btarp\b/i);
+      if (/\bno\s+tarp(?:\s+loads?)?\b|\bnever\s+tarp\b|\bwon'?t\s+tarp\b/i.test(text) && !tarpAmt) addPref('No tarp loads');
+      else if (tarpAmt) addPref(`Tarp pay minimum $${Number(tarpAmt[1])}`);
+    }
     if (/\btarp\s+(?:pay|money|fee)\b[^.!?]{0,30}\b(?:separate|extra|always|on top)\b|\b(?:separate|extra)\s+tarp\s+(?:pay|money|fee)\b|\btarp\s+pay\s+separate\b/i.test(text)) addPref('Tarp pay separate');
+    {
+      const washAmt = text.match(/\bwashout\b[^.!?]{0,40}?\$\s*(\d{2,4})\b/i) ||
+        text.match(/\$\s*(\d{2,4})\b[^.!?]{0,20}?\bwashout\b/i);
+      if (washAmt) addPref(`Washout reimbursement minimum $${Number(washAmt[1])}`);
+    }
     if (/\bwashout\s+(?:pay|money|fee)\b[^.!?]{0,30}\b(?:separate|extra|always|on top)\b|\b(?:separate|extra)\s+washout\s+(?:pay|money|fee)\b|\bwashout\s+pay\s+separate\b/i.test(text)) addPref('Washout pay separate');
+    if (/\bhome\s+nightly\b|\bhome\s+every\s+night\b/i.test(text)) addPref('Home nightly');
+    if (/\bno\s+weekend\s+(?:work|loads?|driving)\b|\bno\s+weekends\b|\bweekends?\s+off\b/i.test(text)) addPref('No weekend work');
+    if (/\bno\s+night\s+(?:driving|loads?|work)\b|\bno\s+nights\b|\bnever\s+drive\s+at\s+night\b/i.test(text)) addPref('No night driving');
+    {
+      const maxW = text.match(/\bmax(?:imum)?\s+weight\s+(?:is\s+)?(\d{1,2},\d{3}|\d{4,5})\b/i);
+      if (maxW) addPref(`Max weight ${Number(maxW[1].replace(/,/g, '')).toLocaleString()} lbs`);
+    }
+    if (/\bno\s+hazmat\b|\bnever\s+hazmat\b|\bno\s+hazardous\b/i.test(text)) addPref('No hazmat');
+    if (/\bonly\s+(?:the\s+)?southeast\b|\bsoutheast\s+(?:only|lanes?\s+only)\b/i.test(text)) addPref('Only Southeast');
+    {
+      // Exceptions: "No Northeast except New York City" keeps the
+      // no-go AND records the exception; never a plain positive.
+      const exc = text.match(/\bexcept\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b/);
+      if (exc && /\b(?:no|never|avoid|stay\s+out\s+of)\b[^.!?]{0,50}\bexcept\b/i.test(text)) {
+        addPref(`Exception: ${exc[1].trim()} OK`);
+      }
+    }
     {
       // Explicit preferred-lane states only ("preferred lanes are
       // Kansas, Nebraska, Iowa and Oklahoma" / "we prefer Kansas,
@@ -3296,7 +3578,7 @@ export class EntityExtractor {
       (/\bfrozen\b/i.test(text) &&
         /\btemp(?:erature)?\b[^.!?\n]{0,30}(?:\d|thirty|forty|fifty|sixty|seventy|eighty|ninety)/i.test(text) &&
         !/\b(?:minus|negative|below\s+zero)\b/i.test(text)) ||
-      /\b(reefer\s+(?:units?\s+)?(?:stop(?:ped)?|shut(?:ting)?\s*down|fail(?:ed|ing)|not\s+cooling|died|down)|(?:unit|compressor)\s+down)\b/i.test(text);
+      /\b(reefer\s+(?:units?\s+)?(?:is\s+|was\s+)?(?:stop(?:ped)?|shut(?:ting)?\s*down|fail(?:ed|ing)|not\s+cooling|isn'?t\s+cooling|died|down)|(?:unit|compressor)\s+down)\b/i.test(text);
     if (reeferSpoilage && !isHypotheticalOrPastScreening && !normalUpdate) {
       out.reefer_spoilage_risk = true;
     }
@@ -3332,13 +3614,13 @@ export class EntityExtractor {
       out.emergency_kind = 'THEFT_SEAL';
     } else if (reeferSpoilage) {
       out.emergency_kind = 'REEFER_FAILURE';
-    } else if (!conditionalRejection && /\b(receiver\s+(?:rejected|refused)|(?:load|freight|pallets?)\s+(?:rejected|refused)|rejected\s+(?:at|the)\s+(?:receiver|dock)|\bos&?d\b|damage\s+on\s+delivery)\b/i.test(text)) {
+    } else if (!conditionalRejection && /\b(receiver\s+(?:rejected|refused)|(?:load|freight|pallets?)\s+(?:rejected|refused)|rejected\s+(?:at|the)\s+(?:receiver|dock)|dock\s+turned\s+(?:the\s+driver|us|him|her)\s+away|turned\s+away\s+at\s+(?:the\s+)?(?:dock|receiver|gate)|seal\s+(?:number\s+)?(?:mismatch|does\s+not\s+match|doesn'?t\s+match|is\s+wrong)|\bos&?d\b|damage\s+on\s+delivery)\b/i.test(text)) {
       out.emergency_kind = 'RECEIVER_REJECTION';
     } else if (/\b(shipper\b[^.\n]{0,20}\b(?:closed|locked)|nobody\s+(?:at|here)|gate\s+(?:is\s+)?locked|load\s+(?:is\s+)?(?:cancelled|canceled|already\s+(?:gone|covered|picked\s+up))|no\s+load\s+ready)\b/i.test(text)) {
       out.emergency_kind = 'SHIPPER_CLOSED_TONU';
     } else if (/\b(impound(?:ed)?|towed|tow\s+truck|booted)\b/i.test(text)) {
       out.emergency_kind = 'IMPOUNDED_TOWED';
-    } else if (/\b(driver\s+(?:in\s+(?:the\s+)?hospital|sick|injured|medical\s+emergency|passed\s+out)|heart\s+attack|paramedics)\b/i.test(text)) {
+    } else if (/\b(driver\s+(?:is\s+|was\s+)?(?:in\s+(?:the\s+)?hospital|sick|ill|injured|medical\s+emergency|passed\s+out)|heart\s+attack|paramedics)\b/i.test(text)) {
       out.emergency_kind = 'MEDICAL';
     } else if (/\b(interstate\s+closed|highway\s+closed|road\s+closure|blizzard|tornado|hurricane|flood(?:ed)?\s+(?:road|highway)|chain\s+law\s+shutdown)\b/i.test(text)) {
       out.emergency_kind = 'SEVERE_WEATHER';
@@ -3352,17 +3634,17 @@ export class EntityExtractor {
       // Do not flip a Carrier Sales or Broker discovery call into PROBLEM mode for a hypothetical question
     } else if (reeferSpoilage || /\b(reefer\s+alarm|alarm\s+code|error\s+code|defrost\s+issue|temp(?:erature)?\s+fluctuat)\b/i.test(text)) {
       out.problem_kind = 'REEFER_ALARM';
-    } else if (/\b(broke\s+down|breakdown|blown\s+tire|blew\s+(?:a\s+|the\s+|out\s+)?(?:steer\s+|drive\s+|trailer\s+)?tire|tire\s+blowout|blowout|steer\s+tire|flat\s+tire|engine\s+(?:light|problem|trouble)|alternator|radiator|air\s+leak|stuck\s+on\s+shoulder|waiting\s+on\s+roadside)\b/i.test(text)) {
+    } else if (/\b(broke\s+down|breakdown|blown\s+tire|blew\s+(?:a\s+|the\s+|out\s+)?(?:steer\s+|drive\s+|trailer\s+)?tire|tire\s+blowout|blowout|steer\s+tire|flat\s+tire|engine\s+(?:light|problem|trouble|died|dead|quit|stalled)|won'?t\s+start|will\s+not\s+start|doesn'?t\s+start|no\s+start|derate\w*|bent\s+(?:a\s+)?rim|hit\s+a\s+curb|alternator|radiator|air\s+leak|stuck\s+on\s+shoulder|waiting\s+on\s+roadside)\b/i.test(text)) {
       out.problem_kind = 'BREAKDOWN';
-    } else if (/\b(out\s+of\s+hours|\bhos\b|11[- ]?hour|14[- ]?hour|clock\s+(?:ran\s+out|expired|is\s+up)|no\s+hours\s+left|eld\s+(?:clock|violation)|(?:only\s+)?(?:\d+|forty|thirty|twenty|fifteen|ten)\s*(?:min(?:ute)?s?|hours?)\s+(?:left\s+)?on\s+(?:his|her|the)\s+(?:hos\s+)?clock)\b/i.test(text)) {
+    } else if (!/\b(?:not|never|isn'?t)\s+out\s+of\s+hours\b/i.test(text) && /\b(out\s+of\s+hours|\bhos\b|11[- ]?hour|14[- ]?hour|clock\s+(?:ran\s+out|expired|is\s+up)|no\s+hours\s+left|eld\s+(?:clock|violation)|(?:only\s+)?(?:\d+|one|two|three|four|five|six|forty|thirty|twenty|fifteen|ten)\s*(?:min(?:ute)?s?|hours?)\s+(?:left\s+)?on\s+(?:his|her|the)\s+(?:hos\s+)?clock)\b/i.test(text)) {
       out.problem_kind = 'HOS_LIMIT';
-    } else if (/\b((?:running|gonna\s+be|will\s+be|we(?:'re|\s+are)\s+going\s+to\s+be)\s+(?:late|behind)|stuck\s+in\s+(?:heavy\s+)?traffic|missed\s+(?:the\s+)?appointment|delay(?:ed)?\s+(?:to|at)\s+(?:pickup|delivery)|mechanic\b[^.!?\n]{0,50}\b(?:hours?|hrs?)\s+(?:out|away|late)\b)\b/i.test(text)) {
+    } else if (/\b((?:running|gonna\s+be|will\s+be|we(?:'re|\s+are)\s+going\s+to\s+be)\s+(?:late|behind)|stuck\s+in\s+(?:heavy\s+)?traffic|(?:missed|will\s+miss|going\s+to\s+miss|miss)\s+(?:the\s+)?(?:delivery\s+|pickup\s+)?appointment|delay(?:ed)?\s+(?:to|at)\s+(?:pickup|delivery)|mechanic\b[^.!?\n]{0,50}\b(?:hours?|hrs?)\s+(?:out|away|late)\b)\b/i.test(text)) {
       out.problem_kind = 'LATE_DELAY';
     } else if (/\b(need(?:s)?\s+(?:to\s+get\s+)?home|home\s+time|must\s+be\s+home\s+(?:this|by)|family\s+emergency\s+home)\b/i.test(text)) {
       out.problem_kind = 'HOME_TIME';
     } else if (/\b(driver\s+(?:quit|refus(?:es|ed|ing)\s+(?:the\s+)?load)|won'?t\s+take\s+it)\b/i.test(text)) {
       out.problem_kind = 'DRIVER_QUIT_REFUSE';
-    } else if (/\b(driver\s+(?:is\s+)?(?:not\s+answering|ghosted|ghosting|is\s+ghosting)|no\s+answer\s+from\s+(?:the\s+)?driver|won'?t\s+pick\s+up|ghosting|haven'?t\s+heard\s+from\s+driver|tracking\s+stopped)\b/i.test(text) && !/\bbroker\s+is\s+not\s+answering\b/i.test(text)) {
+    } else if (/\b((?:cannot|can'?t|could\s+not|unable\s+to)\s+reach\s+(?:the\s+)?driver|driver\s+(?:is\s+)?(?:not\s+answering|unreachable|ghosted|ghosting|is\s+ghosting)|no\s+answer\s+from\s+(?:the\s+)?driver|won'?t\s+pick\s+up|ghosting|haven'?t\s+heard\s+from\s+driver|tracking\s+stopped)\b/i.test(text) && !/\bbroker\s+is\s+not\s+answering\b/i.test(text)) {
       out.problem_kind = 'GHOSTING';
     } else if (/\b(in\s+the\s+shop|repair\s+shop|dealer\s+service|mechanic\s+until)\b/i.test(text)) {
       out.problem_kind = 'TRUCK_IN_SHOP';
@@ -3376,7 +3658,7 @@ export class EntityExtractor {
       out.broker_problem_kind = 'DOUBLE_BROKER_FRAUD';
     } else if (/\b((?:moved|changed|rescheduled)\s+(?:the\s+)?appointment|new\s+(?:pickup|delivery)\s+window|pushed\s+to\s+tomorrow)\b/i.test(text)) {
       out.broker_problem_kind = 'APPOINTMENT_CHANGE';
-    } else if (/\b((?:waiting|waited)\s+(?:here\s+)?(?:for\s+)?(?:\d+|two|three|four|five|six)\s+hours?|detention\s+claim|sitting\s+at\s+(?:shipper|receiver)|checked\s+in\s+at|arrived\s+at\s+\d|detention\s+(?:claim|started|time))\b/i.test(text)) {
+    } else if (/\b((?:waiting|waited)\s+(?:here\s+|at\s+(?:the\s+)?(?:receiver|shipper|dock|gate)\s+)?(?:for\s+)?(?:\d+|two|three|four|five|six)\s+hours?|detention\s+claim|sitting\s+at\s+(?:shipper|receiver)|checked\s+in\s+at|arrived\s+at\s+\d|detention\s+(?:claim|started|time))\b/i.test(text)) {
       out.broker_problem_kind = 'DETENTION_CLAIM';
     } else if (/\b((?:lumper|lumber)\s+(?:receipt|code|fee|needs\s+to\s+be\s+paid)|pay\s+the\s+(?:lumper|lumber))\b/i.test(text) && hasAccessorialTerm(text, 'lumper')) {
       out.broker_problem_kind = 'LUMPER_CLAIM';
@@ -3428,7 +3710,7 @@ export class EntityExtractor {
       };
       // Alphanumeric code: BK-7429 / BK 7429 / BK7429 (also after "is").
       for (const m of text.matchAll(
-        /\b(?:load|pro|ref(?:erence)?)\s*(?:#|number|id|num)?\s*(?:is|was)?\s*(not\s+)?[:#]?\s*([A-Za-z]{1,4}\s*-\s*\d{1,10}|[A-Za-z]{1,4}\s+\d{2,8}|[A-Za-z]{2,4}\d{2,8})\b/gi
+        /\b(?:load|pro|ref(?:erence)?|order|bol)\s*(?:#|number\b|id\b|num\b)?\s*(?:is|was)?\s*(not\s+)?[:#]?\s*([A-Za-z]{1,4}\s*-\s*\d{1,10}|[A-Za-z]{1,4}\s+\d{2,8}|[A-Za-z]{1,4}\d{2,8})\b/gi
       )) {
         const raw = m[2].replace(/\s+/g, '').toUpperCase();
         const code = raw.includes('-') ? raw : raw.replace(/^([A-Z]+)(\d+)$/, '$1-$2');
@@ -3437,13 +3719,19 @@ export class EntityExtractor {
       // Pure-digit code only with an explicit number/# cue ("load 175 miles"
       // is a distance, never a load number).
       for (const m of text.matchAll(
-        /\b(?:load|pro|ref(?:erence)?)\s+(?:#|number|id|num)\s*(?:is|was)?\s*(not\s+)?[:#]?\s*(\d{3,10})\b/gi
+        /\b(?:load|pro|ref(?:erence)?|order|bol)\s+(?:#|number\b|id\b|num\b)\s*(?:is|was)?\s*(not\s+)?[:#]?\s*(\d{3,10})\b/gi
+      )) {
+        pushCandidate(m.index ?? 0, m[2], Boolean(m[1]));
+      }
+      // Bare code: "load 8814" / "load is 8814" (never "load 175 miles").
+      for (const m of text.matchAll(
+        /\bload\s+(?:is\s+)?(not\s+)?(\d{3,10})\b(?!\s*(?:miles?|mi|lbs?|pounds?|dollars?)\b)/gi
       )) {
         pushCandidate(m.index ?? 0, m[2], Boolean(m[1]));
       }
       // Spoken letters + spoken digits: "load number is B K seven four two nine".
       for (const m of text.matchAll(
-        /\b(?:load|pro|ref(?:erence)?)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?([a-z](?:\s+[a-z]){0,3}|[a-z]{2,4})\s+((?:zero|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|one|two|three|four|five|six|seven|eight|nine)){0,7})\b/gi
+        /\b(?:load|pro|ref(?:erence)?|order|bol)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?([a-z](?:\s+[a-z]){0,3}|[a-z]{2,4})\s+((?:zero|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|one|two|three|four|five|six|seven|eight|nine)){0,7})\b/gi
       )) {
         const alpha = m[2]
           .toLowerCase()
@@ -3457,7 +3745,7 @@ export class EntityExtractor {
       }
       // Spoken number only: "load number forty two hundred".
       for (const m of text.matchAll(
-        /\b(?:load|pro|ref(?:erence)?)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){1,5})\b/gi
+        /\b(?:load|pro|ref(?:erence)?|order|bol)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){1,5})\b/gi
       )) {
         const parsed = parseSpokenEnglishNumber(m[2]);
         if (parsed && parsed >= 100 && parsed <= 99999999) {
@@ -3480,6 +3768,10 @@ export class EntityExtractor {
         /\b(?:not|never|nobody|no\s*one|haven'?t|hasn'?t)\b[^.!?\n]{0,25}\b(?:notified|told|informed|updated|called|emailed)\b[^.!?\n]{0,20}\bbroker\b/gi,
         /\b(?:still\s+)?(?:need|needs|have|has)\s+to\s+(?:notify|tell|call|email|update)\s+(?:the\s+)?broker\b/gi,
         /\bbroker\s+needs\s+to\s+be\s+(?:notified|told|informed|updated)\b/gi,
+        // Scope: notified about an earlier/different thing, NOT this
+        // problem — the current problem is still un-notified.
+        /\bnot\s+about\s+(?:this|the\s+(?:breakdown|accident|delay|problem|reefer|load))\b/gi,
+        /\bbroker\b[^.!?\n]{0,40}\bnotified\b[^.!?\n]{0,60}\bbut\s+not\b/gi,
       ];
       const trueRes = [
         /\bbroker\b[^.!?\n]{0,30}\b(?:has\s+been|was|is|already|got)\b[^.!?\n]{0,20}\b(?:notified|told|informed|updated|the\s+(?:email|notice))\b/gi,
@@ -3672,9 +3964,38 @@ export class EntityExtractor {
         pushLoc(m.index ?? 0, 10, city, '', undefined, m[2]);
       }
 
+      // Route / US highway is never an Interstate: "Route 66" stays
+      // Route 66, "US 54 near Tucumcari" stays US 54.
+      for (const m of text.matchAll(
+        new RegExp(`\\b(route|us|u\\.s\\.|highway)\\s*-?\\s*(\\d{1,3})\\b(?:\\s+(?:near|in|at|outside)\\s+([A-Za-z]{3,}(?:\\s+[A-Za-z]{3,})?)\\s*,?\\s+(${stateNames})\\b)?`, 'gi')
+      )) {
+        const kind = /^route$/i.test(m[1]) ? 'Route' : /^highway$/i.test(m[1]) ? 'Highway' : 'US';
+        const city = cityOk(m[3]);
+        pushLoc(m.index ?? 0, 35, city ? `${kind} ${m[2]} near ${city}` : `${kind} ${m[2]}`, '', m[4], undefined);
+      }
+      // Exit suffix letter is part of the exit: "exit 112A on I-40".
+      for (const m of text.matchAll(/\bexit\s+(\d{1,4})([a-z])\b(?:\s+on\s+i\s*-?\s*(\d{1,3}))?/gi)) {
+        pushLoc(m.index ?? 0, 42, m[3] ? `I-${m[3]} exit ${m[1]}${m[2].toUpperCase()}` : `Exit ${m[1]}${m[2].toUpperCase()}`);
+      }
+      // Negated state then real state: "near Amarillo, not in Oklahoma,
+      // in Texas" = Amarillo, Texas (negated state never wins).
+      for (const m of text.matchAll(
+        new RegExp(`\\b(?:near|in|at|outside)\\s+([A-Za-z]{3,}(?:\\s+[A-Za-z]{3,})?)\\s*,?\\s+not\\s+in\\s+(?:${stateNames})\\b\\s*,?\\s*(?:in\\s+)?(${stateNames})\\b`, 'gi')
+      )) {
+        const city = cityOk(m[1]);
+        if (city) pushLoc(m.index ?? 0, 15, city, '', m[2], undefined);
+      }
+
       if (candidates.length > 0) {
         candidates.sort((a, b) => a.score - b.score || a.index - b.index);
-        out.location_mention = candidates[candidates.length - 1].label;
+        let label = candidates[candidates.length - 1].label;
+        // Relabel a Route/US/Highway number the Interstate pattern claimed.
+        const roadKind = text.match(/\b(route|us|u\.s\.|highway)\s*-?\s*(\d{1,3})\b/i);
+        if (roadKind && label.startsWith(`I-${roadKind[2]}`) && !/\bi\s*-?\s*\d/i.test(text)) {
+          const kind = /^route$/i.test(roadKind[1]) ? 'Route' : /^highway$/i.test(roadKind[1]) ? 'Highway' : 'US';
+          label = label.replace(`I-${roadKind[2]}`, `${kind} ${roadKind[2]}`);
+        }
+        out.location_mention = label;
       }
     }
     out.carrier_email = extractSpokenEmail(text);

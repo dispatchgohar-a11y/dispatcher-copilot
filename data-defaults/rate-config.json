@@ -1,8 +1,8 @@
 {
-  "version": "2026-12-04-allin-v2",
-  "week_label": "DAT Spot Week of Dec 4, 2026",
+  "version": "2026-12-11-allin-v3",
+  "week_label": "DAT Spot Dec 5-11, 2026",
   "basis": "all_in",
-  "updated_at": "2026-12-14",
+  "updated_at": "2026-12-11",
   "stale_after_days": 10,
   "currency": "USD",
   "atri_cost_model": {
@@ -27,7 +27,11 @@
     "counter1_min_bump_pct": 0.03,
     "counter1_default_bump_pct": 0.05,
     "counter1_max_bump_pct": 0.08,
-    "concession_max_pcts": [0.4, 0.25, 0.15],
+    "concession_max_pcts": [
+      0.4,
+      0.25,
+      0.15
+    ],
     "require_chip_for_concession": true,
     "posted_old_hours_threshold": 12,
     "deadhead_cost_per_mile": 2.57,
@@ -48,10 +52,10 @@
     "dry_van": {
       "label": "Dry Van",
       "basis": "all_in",
-      "linehaul_avg": 2.49,
+      "linehaul_avg": 2.53,
       "all_in_avg": 3.23,
       "market_low": 2.85,
-      "market_high": 3.30,
+      "market_high": 3.3,
       "verdict_bands": {
         "good_min": 3.23,
         "fair_min": 2.85,
@@ -63,32 +67,32 @@
     "reefer": {
       "label": "Reefer",
       "basis": "all_in",
-      "linehaul_avg": 2.88,
-      "all_in_avg": 3.69,
+      "linehaul_avg": 2.9,
+      "all_in_avg": 3.67,
       "market_low": 3.25,
       "market_high": 3.75,
       "verdict_bands": {
-        "good_min": 3.69,
+        "good_min": 3.67,
         "fair_min": 3.25,
         "low_below": 3.25
       },
       "default_walk_away_floor_rpm": 2.75,
-      "target_counter_1_rpm": 3.80
+      "target_counter_1_rpm": 3.8
     },
     "flatbed": {
       "label": "Flatbed",
       "basis": "all_in",
-      "linehaul_avg": 2.71,
-      "all_in_avg": 3.60,
+      "linehaul_avg": 2.73,
+      "all_in_avg": 3.57,
       "market_low": 3.15,
       "market_high": 3.65,
       "verdict_bands": {
-        "good_min": 3.60,
+        "good_min": 3.57,
         "fair_min": 3.15,
         "low_below": 3.15
       },
-      "default_walk_away_floor_rpm": 2.70,
-      "target_counter_1_rpm": 3.70
+      "default_walk_away_floor_rpm": 2.7,
+      "target_counter_1_rpm": 3.7
     }
   },
   "lane_floor_overrides": [

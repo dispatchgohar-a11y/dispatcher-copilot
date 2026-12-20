@@ -15,7 +15,7 @@ import type {
 } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const DATA_DIR = path.resolve(__dirname, '../../data');
+export const DATA_DIR = process.env.DISPATCHER_DATA_DIR ? path.resolve(process.env.DISPATCHER_DATA_DIR) : path.resolve(__dirname, '../../data');
 
 function readJson<T>(filename: string): T {
   const filePath = path.join(DATA_DIR, filename);

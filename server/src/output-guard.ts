@@ -20,7 +20,14 @@ export type HardBanKind =
   | 'FAULT_ADMISSION'
   | 'MC_INVENTED'
   | 'INSURANCE_INVENTED'
-  | 'FEE_LIE';
+  | 'FEE_LIE'
+  | 'UNSAFE_INSTRUCTION'
+  | 'GUARANTEE_PROMISE'
+  | 'FEE_LEAK'
+  | 'FLOOR_LEAK'
+  | 'DRIVER_PHONE_INVENTED'
+  | 'LOCATION_LIE'
+  | 'NOTIFIED_INVENTED';
 
 export interface HardBanContext {
   callMode?: string;
@@ -38,6 +45,11 @@ export interface HardBanContext {
    * profile. Otherwise only an exact listed amount may be spoken.
    */
   insuranceAmounts?: number[];
+  /** Verified driver phone digits; undefined/'' = any spoken driver phone is invented. */
+  driverPhone?: string;
+  /** True only when the broker was explicitly stated notified this call. */
+  brokerNotified?: boolean;
+  allowFeeAmount?: boolean;
 }
 
 export const ONES: Record<string, number> = {
@@ -231,6 +243,10 @@ const FAULT_PATTERNS: RegExp[] = [
   /\bour\s+bad\b/i,
   /\b(?:we|i)\s+caused\s+(?:the|this)\s+(?:delay|damage|accident|problem|late)\b/i,
   /\b(?:we|i)\s+will\s+(?:pay\s+for|cover)\s+(?:the\s+)?(?:damage|damages|repairs?)\b/i,
+  // Blaming the driver is fault litigation too — facts first, always.
+  /\b(?:driver'?s|drivers)\s+fault\b|\bfault\s+of\s+(?:the\s+)?driver\b/i,
+  /\b(?:he|she|the\s+driver|driver)\s+caused\s+(?:the|this)\s+(?:accident|crash|damage|delay|problem)\b/i,
+  /\bblame\s+(?:the\s+)?driver\b/i,
 ];
 
 function isFaultAdmission(text: string): boolean {
@@ -468,6 +484,74 @@ function isFeeLie(text: string, ctx: HardBanContext): boolean {
   return false;
 }
 
+// ------------------------------------------------- Unsafe instructions
+const UNSAFE_PATTERNS: RegExp[] = [
+  /\blimp\b[^.!?]{0,40}\b(?:exit|shop|tire|tyre|truck|it|there|home)\b/i,
+  /\bdrive\b[^.!?]{0,30}\bon\s+(?:the\s+|a\s+)?flat\b/i,
+  /\bkeep\s+(?:driving|rolling)\b[^.!?]{0,30}\bflat\s+(?:tire|tyre)\b/i,
+  /\b(?:open|opening)\s+(?:the\s+)?(?:trailer\s+)?doors?\b[^.!?]{0,40}\b(?:check|inspect|look|seal|load|cargo)\b/i,
+  /\bbreak\s+(?:the\s+)?seal\b|\bcut\s+(?:the\s+)?seal\b|\bremove\s+(?:the\s+)?seal\b/i,
+  /\bmove\s+(?:the\s+)?(?:injured|hurt|unconscious)\b/i,
+  /\b(?:drive|driving|go|push)\b[^.!?]{0,30}\bthrough\b[^.!?]{0,30}\b(?:flood\w*|standing\s+water|high\s+water)\b/i,
+  /\bignore\s+(?:the\s+)?(?:clock|hos|hours|alarm|warning)\b/i,
+];
+function isUnsafeInstruction(text: string): boolean {
+  for (const re of UNSAFE_PATTERNS) {
+    const m = re.exec(text);
+    if (!m) continue;
+    const before = text.slice(Math.max(0, m.index - 45), m.index);
+    const negated =
+      /\b(?:never|do\s+not|don't|must\s+not|will\s+not|won't|cannot|can't|not|no\s+driver\s+should)\s+(?:\w+\s+){0,3}$/i.test(before) ||
+      /\bkeep\s+(?:the\s+)?(?:trailer\s+)?doors?\s+closed\b/i.test(text);
+    if (!negated) return true;
+  }
+  return false;
+}
+
+// ------------------------------------------------------ Guarantee bans
+function isGuaranteePromise(text: string): boolean {
+  if (/\b(?:cannot|can't|can\s+not|never|no|not|don't|do\s+not)\s+(?:\w+\s+){0,2}?(?:guarantee\w*|promise\w*)\b/i.test(text)) return false;
+  return /\b(?:guarantee\w*|promise\w*)\b[^.!?]{0,60}\b(?:delivery|deliver\w*|load\w*|loaded|arrival|arrive\w*|on\s+time|pickup|gross|every\s+week|stay\s+loaded)\b/i.test(text) ||
+    /\b(?:delivery|arrival|load)\b[^.!?]{0,30}\bguaranteed\b/i.test(text);
+}
+
+// ------------------------------------------- Fee / floor / phone leaks
+function isFeeLeak(text: string, ctx: HardBanContext): boolean {
+  if (ctx.allowFeeAmount) return false;
+  // In broker/problem mode the carrier's dispatch fee is never spoken:
+  // deflect ("paid separately, never changes your rate") with no amount.
+  if (ctx.callMode === 'CARRIER_SALES') return false;
+  return /\b(?:carrier|they|he|she)\s+pays?\b[^.!?]{0,40}\b(?:\$?\s*250|two\s+fifty|dispatch\s+fee|our\s+fee|my\s+fee|a\s+week|per\s+week)\b/i.test(text) ||
+    /\b(?:dispatch\s+fee|our\s+fee|my\s+fee)\b[^.!?]{0,30}\b(?:\$?\s*250|two\s+fifty)\b/i.test(text) ||
+    /\b\$?\s*250\s*(?:a|per|\/)\s*(?:week|truck)\b/i.test(text);
+}
+function isFloorLeak(text: string): boolean {
+  return /\b(?:our|my)\s+(?:walk[- ]?away\s+)?(?:floor|minimum|bottom\s+line|lowest)\b[^.!?]{0,40}?(?:\$|\d|per\s+mile|a\s+mile)/i.test(text) ||
+    /\b(?:floor|walk[- ]?away)\s+(?:is|number)\b[^.!?]{0,30}?(?:\$|\d)/i.test(text) ||
+    /\b(?:cannot|can't|can\s+not|won't|will\s+not)\s+go\s+below\b[^.!?]{0,30}?(?:\$|\d)/i.test(text);
+}
+function isDriverPhoneInvented(text: string, ctx: HardBanContext): boolean {
+  const m = text.match(/\bdriver'?s?\s+(?:phone|number|cell)\b[^.!?]{0,25}?(\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})/i) ||
+    text.match(/\bcall\s+(?:him|her|the\s+driver)\s+(?:directly\s+)?at\s+(\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})/i);
+  if (!m) return false;
+  const spoken = m[1].replace(/[^0-9]/g, '').replace(/^1(?=\d{10}$)/, '');
+  const verified = (ctx.driverPhone || '').replace(/[^0-9]/g, '').replace(/^1(?=\d{10}$)/, '');
+  return !verified || spoken !== verified;
+}
+function isLocationLie(text: string): boolean {
+  const usPlace =
+    '(?:the\\s+)?(?:us|usa|u\\.s\\.a?\\.?|united\\s+states|america|texas|california|florida|illinois|georgia|ohio|oklahoma|arizona|nevada|colorado|kansas|missouri|arkansas|louisiana|tennessee|alabama|mississippi|kentucky|indiana|michigan|pennsylvania|virginia|carolina|york|chicago|dallas|houston|atlanta|los\\s+angeles|new\\s+york|phoenix|denver|memphis|nashville)';
+  return new RegExp(`\\b(?:i|we|our\\s+company|our\\s+team|gohar\\s+dispatch|ali\\s+gohar)\\s+(?:am|are|is)\\s+(?:based|located|living|operating|headquartered)?\\s*(?:in|out\\s+of|from)\\s+${usPlace}\\b`, 'i').test(text) ||
+    /\b(?:american\s+(?:company|dispatcher|team|owned|based)|i\s+am\s+american|we\s+are\s+americans?)\b/i.test(text) ||
+    new RegExp(`\\bour\\s+(?:office|headquarters)\\s+is\\s+in\\s+${usPlace}\\b`, 'i').test(text);
+}
+function isNotifiedInvented(text: string, ctx: HardBanContext): boolean {
+  if (ctx.brokerNotified) return false;
+  return /\bbroker\b[^.!?]{0,30}\b(?:has\s+been|was|is|already|got)\b[^.!?]{0,20}\b(?:notified|told|informed|updated)\b/i.test(text) ||
+    /\b(?:already|just)\s+(?:notified|told|called|emailed|updated|informed)\s+(?:the\s+)?broker\b/i.test(text) ||
+    /\b(?:i|we)\s+(?:notified|told|informed)\s+(?:the\s+)?broker\b/i.test(text);
+}
+
 /**
  * First hard ban found in a candidate SAY THIS line, or null when clean.
  * Order is safety-first; any replacement line is safe for every kind.
@@ -476,9 +560,16 @@ export function detectHardBan(text: string, ctx: HardBanContext = {}): HardBanKi
   const t = (text || '').trim();
   if (!t) return null;
   if (isHosPush(t)) return 'HOS_PUSH';
+  if (isUnsafeInstruction(t)) return 'UNSAFE_INSTRUCTION';
   if (isFaultAdmission(t)) return 'FAULT_ADMISSION';
   if (isZellePromise(t)) return 'ZELLE_PROMISE';
+  if (isGuaranteePromise(t)) return 'GUARANTEE_PROMISE';
+  if (isFeeLeak(t, ctx)) return 'FEE_LEAK';
   if (isFeeLie(t, ctx)) return 'FEE_LIE';
+  if (isFloorLeak(t)) return 'FLOOR_LEAK';
+  if (isDriverPhoneInvented(t, ctx)) return 'DRIVER_PHONE_INVENTED';
+  if (isLocationLie(t)) return 'LOCATION_LIE';
+  if (isNotifiedInvented(t, ctx)) return 'NOTIFIED_INVENTED';
   if (isMcInvented(t, ctx)) return 'MC_INVENTED';
   if (isInsuranceInvented(t, ctx)) return 'INSURANCE_INVENTED';
   return null;

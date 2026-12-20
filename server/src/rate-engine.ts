@@ -653,16 +653,19 @@ export function enforceFloorOnText(params: FloorGuardParams): { safe: boolean; t
   const loadedMiles = params.loadedMiles && params.loadedMiles > 0 ? params.loadedMiles : null;
   const allowed = new Set((params.allowedAmounts || []).filter((v) => v > 0));
 
-  const clauseAround = (index: number): string => {
+  const clauseAround = (index: number, amtEnd: number): string => {
     const before = text.slice(0, index);
     const start =
       Math.max(
         before.lastIndexOf('.'), before.lastIndexOf(';'), before.lastIndexOf(','),
         before.toLowerCase().lastIndexOf(' but '), before.toLowerCase().lastIndexOf(' however ')
       ) + 1;
-    const rest = text.slice(index);
+    // Search for the clause end AFTER the amount itself: the comma in
+    // "$1,500 will not work" is inside the amount, and ending the clause
+    // there hid the refusal words and blocked a plain restatement.
+    const rest = text.slice(amtEnd);
     const endMatch = rest.match(/[.;,]|\sbut\s|\showever\s/i);
-    const end = endMatch && endMatch.index !== undefined ? index + endMatch.index : text.length;
+    const end = endMatch && endMatch.index !== undefined ? amtEnd + endMatch.index : text.length;
     return text.slice(start, end);
   };
 
@@ -673,7 +676,7 @@ export function enforceFloorOnText(params: FloorGuardParams): { safe: boolean; t
           ? Math.round(amt.value * loadedMiles)
           : null
         : amt.value;
-    const clause = clauseAround(amt.index);
+    const clause = clauseAround(amt.index, amt.end);
     const tail = text.slice(amt.end, amt.end + 24);
 
     if (totalEq !== null && allowed.has(totalEq)) continue;
@@ -711,13 +714,20 @@ export function enforceFloorOnText(params: FloorGuardParams): { safe: boolean; t
     const refusalGoverns =
       /\b(?:can't|cannot|can\s+not|won't|unable\s+to|not)\s+(?:\w+\s+){0,2}$/i.test(
         text.slice(Math.max(0, amt.index - 32), amt.index)
-      ) || /\b(?:doesn't\s+cover|does\s+not\s+cover|doesn't\s+work|does\s+not\s+work|won't\s+work|is\s+too\s+low|below\s+(?:what|our|truck))\b/i.test(clause);
+      ) || /\b(?:doesn't\s+cover|does\s+not\s+cover|doesn't\s+work|does\s+not\s+work|won't\s+work|will\s+not\s+work|is\s+too\s+low|below\s+(?:what|our|truck))\b/i.test(clause);
     const restatesOffer =
       totalEq !== null &&
       brokerOffer !== null &&
       totalEq === brokerOffer &&
-      /\b(?:offer\s+is|you\s+offered|your\s+offer|did\s+you\s+say|pickup\s+at|got\s+it|below|can't|cannot|won't|doesn't\s+cover|does\s+not\s+cover)\b/i.test(clause);
-    if (!acceptanceGoverns && (refusalGoverns || restatesOffer)) continue;
+      /\b(?:offer\s+is|you\s+offered|your\s+offer|your\s+\$?\s*[\d,]+\s+offer|offer\s+on|did\s+you\s+say|pickup\s+at|got\s+it|below|can't|cannot|won't|doesn't\s+cover|does\s+not\s+cover)\b/i.test(clause);
+    // Restating the broker's own RANGE ("not a $700 to $800 range") is
+    // not accepting either end; only an acceptance verb governing the
+    // amount blocks. Without this the floor guard replaced the exact-
+    // firm-rate ask with a generic walk-away line.
+    const rangeRestate =
+      /\brange\b/i.test(clause) &&
+      /\$\s*[\d,]+\s*(?:to|-|–|through)\s*\$?\s*[\d,]+/i.test(clause);
+    if (!acceptanceGoverns && (refusalGoverns || restatesOffer || rangeRestate)) continue;
 
     const belowFloor =
       amt.kind === 'per_mile'

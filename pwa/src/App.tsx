@@ -1007,15 +1007,16 @@ export function App() {
   };
 
   const handleReplayTts = () => {
-    // Mute is mute: replay must not speak while TTS is muted.
-    if (ttsMutedRef.current) return;
+    // Mute is mute: replay must not speak while TTS is muted, and never
+    // talk over the broker/carrier while they are speaking (barge-in gate).
+    if (ttsMutedRef.current || brokerSpeakingRef.current) return;
     const line =
       directive?.say_this || 'Hi, calling about your posted load — is it still available?';
     ttsSpeakerRef.current?.speak(line);
   };
 
   const handleReplayPreviousLine = (line: string) => {
-    if (ttsMutedRef.current) return;
+    if (ttsMutedRef.current || brokerSpeakingRef.current) return;
     if (!line.trim()) return;
     ttsSpeakerRef.current?.speak(line);
   };

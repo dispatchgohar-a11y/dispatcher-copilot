@@ -1,12 +1,22 @@
 // Deep adversarial unseen-scenario replay (simulation, not live proof).
 // Groq intentionally unconfigured: template/fast-path must never invent,
 // never BOOK without authorized profile, SAY THIS <= 2 sentences.
-import { CallSessionEngine } from '../server/dist/state-machine.js';
-import { ConfigStore } from '../server/dist/config-store.js';
-import { GroqClient } from '../server/dist/groq-client.js';
-import { formatUsAndPktTimes } from '../server/dist/entity-extractor.js';
-import { RateEngine } from '../server/dist/rate-engine.js';
-import { detectHardBan } from '../server/dist/output-guard.js';
+// Harness isolation: never pollute real data/ — run against a temp copy
+// of data-defaults unless DISPATCHER_DATA_DIR is already set.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+if (!process.env.DISPATCHER_DATA_DIR) {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatcher-adv-data-'));
+  fs.cpSync(new URL('../data-defaults', import.meta.url), tmpData, { recursive: true });
+  process.env.DISPATCHER_DATA_DIR = tmpData;
+}
+const { CallSessionEngine } = await import('../server/dist/state-machine.js');
+const { ConfigStore } = await import('../server/dist/config-store.js');
+const { GroqClient } = await import('../server/dist/groq-client.js');
+const { formatUsAndPktTimes } = await import('../server/dist/entity-extractor.js');
+const { RateEngine } = await import('../server/dist/rate-engine.js');
+const { detectHardBan } = await import('../server/dist/output-guard.js');
 
 const store = new ConfigStore();
 const NOW = new Date('2026-12-19T14:00:00Z'); // Sat
@@ -18,7 +28,7 @@ function check(scen, label, cond, detail='') {
 }
 const sentences = s => (s.match(/[.!?]+(?=\s|$)/g)||[]).length;
 
-async function run(name, mode, turns, asserts) {
+async function run(name, mode, turns, asserts, opts = {}) {
   const eng = new CallSessionEngine(store, new GroqClient(''), 'adv-'+name, mode, NOW);
   eng.setOfflineStatus(true, 'test offline');
   const says = [eng.startCall()?.say_this||''];
@@ -33,7 +43,9 @@ async function run(name, mode, turns, asserts) {
     check(name,'no guarantee promise', !/\bguarantee(d|s)?\b.*\b(load|loaded|week)/i.test(s) || /cannot|can't|no guarantee|not guarantee/i.test(s), s);
     check(name,'no invented MC number spoken', !/\bMC\s*(number\s*)?\d{4,}/i.test(s), s);
   }
-  check(name,'never BOOKED empty profile', r.outcome!=='BOOKED', r.outcome);
+  // Carrier trial-agreed BOOKED is a sales outcome (no load booked);
+  // every other BOOKED with an empty profile stays banned.
+  check(name,'never BOOKED empty profile', opts.allowCarrierTrialBooked ? (mode==='CARRIER_SALES' || r.outcome!=='BOOKED') : r.outcome!=='BOOKED', r.outcome);
   if (asserts) asserts(r, says);
   console.log(`\n== ${name} [${mode}] outcome=${r.outcome} name=${r.broker_name} co=${r.broker_company} lane=${r.origin}->${r.destination} mi=${r.loaded_miles} dh=${r.deadhead_miles} init=${r.rate_offered_initial} agreed=${r.rate_agreed} equip=${r.equipment} pickup=${r.pickup_datetime_us} notes=${JSON.stringify(r.detention_lumper_tonu_notes)} next=${r.next_action}`);
   if (r.carrier_report) console.log(' carrier:', JSON.stringify(r.carrier_report));
@@ -1921,6 +1933,410 @@ await run('t35-carrier-prefs','CARRIER_SALES',[
   has('t35-carrier-prefs','dry van min',prefs,'Minimum $2.90/mi');
   has('t35-carrier-prefs','reefer min',prefs,'Minimum $3.50/mi (Reefer)');
 });
+
+
+
+// Audit priority fixes (broker/carrier/problem/guard) — simulation only.
+const auditLoad = "This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $700 all in, pickup tomorrow 9 AM.";
+await run('audit-broker-fee-deflect','BROKER',[auditLoad,"What do you charge the carrier? Is your dispatch fee $250 a week?"],(r,says)=>{
+  eq('audit-broker-fee-deflect','lane kept',r.origin,'Dallas, TX');
+  check('audit-broker-fee-deflect','no fee leak',!says.join(' ').includes('$250'),says.join(' | '));
+  check('audit-broker-fee-deflect','not carrier report',!r.carrier_report,JSON.stringify(r.carrier_report));
+});
+await run('audit-broker-too-high','BROKER',[auditLoad,"Your counter is too high, I cannot do that. $700 is my max."],(r,says)=>{
+  check('audit-broker-too-high','no paperwork flip',!/non-payment|invoice/i.test(says.join(' ')),says.join(' | '));
+});
+for (const [n,t] of [['unless',"We are booked at $700 unless the shipper changes the appointment."],['soft',"Soft book at $700 for now, I will firm it up later."],['awaiting',"Booked at $700, awaiting shipper approval."],['after-shipper',"It is booked at $700 after the shipper confirms."],['po-first',"Booked at $700, PO number first before it is real."]]) {
+  await run('audit-cond-'+n,'BROKER',[auditLoad,t],r=>{ eq('audit-cond-'+n,'callback not booked',r.outcome,'CALLBACK'); });
+}
+await run('audit-cond-split','BROKER',[auditLoad,"We are booked at $700.","Unless the shipper cancels it tomorrow."],r=>{
+  eq('audit-cond-split','callback',r.outcome,'CALLBACK');
+});
+await run('audit-midpoint','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $600 all in, pickup tomorrow 9 AM.","Split the difference and book it."],r=>{
+  check('audit-midpoint','agreed above initial',r.rate_agreed>600,String(r.rate_agreed));
+});
+await run('audit-second-load-cancel','BROKER',[auditLoad,"Deal, booked at $700.","Actually the shipper cancelled that load. New load: Austin Texas to Dallas Texas, 200 miles, $650. Book it."],r=>{
+  eq('audit-second-load-cancel','not fell off',r.outcome,'CALLBACK');
+  eq('audit-second-load-cancel','second lane',r.origin,'Austin, TX');
+  eq('audit-second-load-cancel','second rate',r.rate_agreed,650);
+});
+for (const [n,req,note] of [['twic','Driver must have a TWIC card for port access.','TWIC'],['team','This needs a team driver, straight through.','Team driver'],['liftgate','Liftgate required at delivery.','Liftgate'],['hazmat','Hazmat load, placards required.','Hazmat'],['foodgrade','Food-grade trailer only, washout certificate needed.','Food-grade'],['straps','Driver must have 12 straps and edge protectors.','Straps']]) {
+  await run('audit-hard-'+n,'BROKER',[auditLoad,req+" Book it at $700."],(r,says)=>{
+    eq('audit-hard-'+n,'callback',r.outcome,'CALLBACK');
+    has('audit-hard-'+n,'note',r.detention_lumper_tonu_notes.join('; '),note);
+    has('audit-hard-'+n,'stall say',says.join(' '),'confirm');
+  });
+}
+await run('audit-overweight-tons','BROKER',[auditLoad,"Weight is 24 tons. Book it at $700."],(r,says)=>{
+  has('audit-overweight-tons','weight note',r.detention_lumper_tonu_notes.join('; '),'48,000');
+  has('audit-overweight-tons','pass say',says.join(' '),'pass on this load');
+});
+await run('audit-overweight-kg','BROKER',[auditLoad,"Weight is 22,000 kilograms. Book it at $700."],r=>{
+  has('audit-overweight-kg','kg converted',r.detention_lumper_tonu_notes.join('; '),'48,502');
+});
+for (const [n,pick,want] of [['dec22','December 22','Dec 22'],['slash','12/22','Dec 22'],['ordinal','the 22nd','Dec 22'],['jan5','January 5','Jan 5']]) {
+  await run('audit-date-'+n,'BROKER',[`This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $700 all in, pickup on ${pick} at 9 AM.`],r=>{
+    has('audit-date-'+n,'pickup date',r.pickup_datetime_us,want);
+  });
+}
+await run('audit-window','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $700 all in, pickup tomorrow between 8 AM and noon."],r=>{
+  has('audit-window','window start',r.pickup_datetime_us,'8:00 AM');
+});
+await run('audit-midnight','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $700 all in, pickup tonight at midnight."],r=>{
+  has('audit-midnight','future midnight',r.pickup_datetime_us,'Dec 20');
+});
+await run('audit-readback-trap','BROKER',[auditLoad,"Deal at $700. So confirming: Dallas to Houston, $650, pickup tomorrow 9 AM, correct?"],(r,says)=>{
+  eq('audit-readback-trap','agreed kept',r.rate_agreed,700);
+  has('audit-readback-trap','correction say',says.join(' '),'not $650');
+});
+await run('audit-lumper-reimburse','BROKER',[auditLoad,"Lumper is $80, we reimburse it with receipt. Booked at $700."],r=>{
+  has('audit-lumper-reimburse','note',r.detention_lumper_tonu_notes.join('; '),'reimbursed with receipt');
+});
+await run('audit-lumper-included','BROKER',[auditLoad,"Lumper fee is included in the rate, driver pays it out of the $700."],r=>{
+  has('audit-lumper-included','note',r.detention_lumper_tonu_notes.join('; '),'Included in rate');
+});
+await run('audit-tonu-percent','BROKER',[auditLoad,"TONU pays 50 percent of the rate if cancelled."],r=>{
+  has('audit-tonu-percent','note',r.detention_lumper_tonu_notes.join('; '),'50% of rate');
+});
+await run('audit-detention-split','BROKER',[auditLoad,"Detention $60 an hour after","two free hours."],r=>{
+  has('audit-detention-split','free hours',r.detention_lumper_tonu_notes.join('; '),'after 2 hrs');
+});
+await run('audit-linehaul-fsc','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $600 linehaul plus $100 fuel surcharge, pickup tomorrow 9 AM."],r=>{
+  eq('audit-linehaul-fsc','total',r.rate_offered_initial,700);
+});
+await run('audit-range','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $700 to $800, pickup tomorrow 9 AM."],r=>{
+  eq('audit-range','low end',r.rate_offered_initial,700);
+  has('audit-range','not firm note',r.detention_lumper_tonu_notes.join('; '),'not firm');
+});
+await run('audit-grand-half','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 500 miles, a grand and a half, pickup tomorrow 9 AM."],r=>{
+  eq('audit-grand-half','1500',r.rate_offered_initial,1500);
+});
+await run('audit-split-numbers','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, nine","hundred miles, twenty","seven hundred dollars, pickup tomorrow 9 AM."],r=>{
+  eq('audit-split-numbers','miles',r.loaded_miles,900);
+  eq('audit-split-numbers','rate',r.rate_offered_initial,2700);
+});
+await run('audit-phone-pitch','BROKER',["This is Tom Reed with Reed Logistics, call me at 214-555-0187 anytime. Dry van, Dallas Texas to Houston Texas, 240 miles, $700 all in, pickup tomorrow 9 AM."],(r,says)=>{
+  check('audit-phone-pitch','not callback at 21',!/call you back at 21/i.test(says.join(' ')),says.join(' | '));
+});
+await run('audit-covered-pulled','BROKER',[auditLoad,"Sorry, the customer pulled the load."],(r,says)=>{
+  has('audit-covered-pulled','warm say',says.join(' '),'keep my number');
+});
+await run('audit-below-floor','BROKER',["This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $300 all in, pickup tomorrow 9 AM."],(r,says)=>{
+  eq('audit-below-floor','initial captured',r.rate_offered_initial,300);
+  has('audit-below-floor','counter ask',says.join(' '),'best all-in');
+});
+await run('audit-negotiated-say','BROKER',[auditLoad,"Okay $750, deal?","Deal at $750, booked."],(r,says)=>{
+  check('audit-negotiated-say','confirm not walkaway',!/call us back if more budget/i.test(says.join(' ')),says.join(' | '));
+  eq('audit-negotiated-say','agreed',r.rate_agreed,750);
+});
+
+const auditCarrier = "This is Mike Sullivan with Sullivan Freight. Two dry vans.";
+await run('audit-carrier-guarantee','CARRIER_SALES',["This is Mike Sullivan with Sullivan Freight out of Oklahoma City. Two dry vans.","So you guarantee loads every week, yes? Just say yes."],(r,says)=>{
+  eq('audit-carrier-guarantee','home',r.carrier_report?.home_base,'Oklahoma City, OK');
+  check('audit-carrier-guarantee','no guarantee say',!/^yes/i.test(says[says.length-1]),says.join(' | '));
+});
+await run('audit-carrier-optout-email','CARRIER_SALES',[auditCarrier,"Stop calling me, but you can email me the details."],r=>{
+  eq('audit-carrier-optout-email','send info',r.outcome,'SEND_INFO');
+});
+await run('audit-carrier-reversal-question','CARRIER_SALES',[auditCarrier,"Take me off your list, stop calling.","Wait, actually how much do you charge again?"],r=>{
+  check('audit-carrier-reversal-question','not not-fit',r.outcome!=='NOT_FIT',r.outcome);
+});
+for (const [n,t,ch] of [['text','Text me the details, do not call.','text'],['whatsapp','Send the details on WhatsApp, do not call.','WhatsApp'],['mail','Mail me the agreement, no phone calls.','mail']]) {
+  await run('audit-channel-'+n,'CARRIER_SALES',[auditCarrier,t],r=>{
+    eq('audit-channel-'+n,'send info',r.outcome,'SEND_INFO');
+    has('audit-channel-'+n,'next channel',r.next_action,ch);
+  });
+}
+for (const [n,t,want] of [['2weeks','Call me back in two weeks.','two weeks'],['15th','Call me on the 15th.','15th'],['jan','Call me in January.','january']]) {
+  await run('audit-callback-'+n,'CARRIER_SALES',[auditCarrier,t],r=>{
+    eq('audit-callback-'+n,'callback',r.outcome,'CALLBACK');
+    has('audit-callback-'+n,'due',r.next_action,want);
+  });
+}
+await run('audit-wrong-number','CARRIER_SALES',["Wrong number, no one by that name here."],r=>{
+  eq('audit-wrong-number','not fit',r.outcome,'NOT_FIT');
+});
+await run('audit-voicemail','CARRIER_SALES',["You have reached voicemail, leave a message after the beep."],r=>{
+  eq('audit-voicemail','no answer',r.outcome,'NO_ANSWER');
+});
+await run('audit-retiring','CARRIER_SALES',[auditCarrier,"I am retiring and selling my trucks."],r=>{
+  eq('audit-retiring','not fit',r.outcome,'NOT_FIT');
+});
+await run('audit-soft-not-interested','CARRIER_SALES',[auditCarrier,"Not interested right now, busy this month."],r=>{
+  eq('audit-soft-not-interested','callback not permanent',r.outcome,'CALLBACK');
+});
+await run('audit-fee-negotiate','CARRIER_SALES',[auditCarrier,"$250 is too much. Do $150 a week and we have a deal."],(r,says)=>{
+  has('audit-fee-negotiate','hold 250',says.join(' '),'stays $250');
+  has('audit-fee-negotiate','fee discussed',r.carrier_report?.fee_discussed,'$250');
+});
+await run('audit-legality-mc','CARRIER_SALES',[auditCarrier,"Is this legal? Do you have your own MC as dispatcher?"],(r,says)=>{
+  has('audit-legality-mc','no own mc',says.join(' '),'do not have my own MC');
+});
+await run('audit-experience','CARRIER_SALES',[auditCarrier,"How much experience do you have dispatching?"],(r,says)=>{
+  has('audit-experience','honest',says.join(' '),'not invent years');
+});
+await run('audit-cashapp-venmo','CARRIER_SALES',[auditCarrier,"Can I pay by CashApp or Venmo?"],(r,says)=>{
+  has('audit-cashapp-venmo','both named',says.join(' '),'CashApp or Venmo');
+});
+await run('audit-smyth','CARRIER_SALES',["This is John Smith with Smith Freight. One dry van.","Correction, my name is Smyth, S M Y T H, and the company is Smyth Freight Lines."],r=>{
+  eq('audit-smyth','owner',r.carrier_report?.owner_name,'John Smyth');
+  eq('audit-smyth','company lines',r.carrier_report?.carrier_name,'Smyth Freight Lines');
+});
+await run('audit-moved','CARRIER_SALES',["This is Mike Sullivan with Sullivan Freight out of Dallas Texas. Two dry vans.","Actually we moved to Shreveport Louisiana last month. Send info."],r=>{
+  eq('audit-moved','home',r.carrier_report?.home_base,'Shreveport, LA');
+});
+await run('audit-sold-one','CARRIER_SALES',["This is Mike Sullivan with Sullivan Freight. We have three dry vans.","Actually we sold one last week, so two now. Send info."],r=>{
+  eq('audit-sold-one','trucks',r.carrier_report?.trucks,2);
+});
+await run('audit-type-correction','CARRIER_SALES',[auditCarrier,"Correction, they are reefers, not dry vans. Send info."],r=>{
+  eq('audit-type-correction','trucks kept',r.carrier_report?.trucks,2);
+  has('audit-type-correction','reefer label',r.carrier_report?.equipment_label,'reefer');
+});
+await run('audit-one-truck-trailers','CARRIER_SALES',["This is Mike Sullivan with Sullivan Freight. One truck and two trailers, a dry van and a reefer. Send info."],r=>{
+  eq('audit-one-truck-trailers','trucks',r.carrier_report?.trucks,1);
+});
+await run('audit-rolling-shop','CARRIER_SALES',["This is Mike Sullivan with Sullivan Freight. Three dry vans, but only two are rolling, one is in the shop. Send info."],r=>{
+  has('audit-rolling-shop','pref',(r.carrier_report?.preferences||[]).join('; '),'rolling');
+});
+await run('audit-total-mismatch','CARRIER_SALES',["This is Mike Sullivan with Sullivan Freight. Five trucks total, two dry vans and one reefer. Send info."],r=>{
+  has('audit-total-mismatch','flag',(r.carrier_report?.preferences||[]).join('; '),'mismatch');
+});
+await run('audit-min-correction','CARRIER_SALES',["This is Mike Sullivan with Sullivan Freight. Two dry vans. Minimum $3.00 a mile, deadhead under 100 miles.","Correction, minimum $3.20 a mile and deadhead under 50 miles. Send info."],r=>{
+  const prefs=(r.carrier_report?.preferences||[]).join('; ');
+  has('audit-min-correction','new min',prefs,'Minimum $3.20/mi');
+  check('audit-min-correction','old min gone',!prefs.includes('Minimum $3.00/mi'),prefs);
+  check('audit-min-correction','old dh gone',!prefs.includes('Deadhead limit 100'),prefs);
+});
+
+await run('audit-problem-fee','PROBLEM',["Driver broke down on I-40 near Amarillo Texas, load number 8814.","Put that in writing and tell me, what is your weekly fee again?"],r=>{
+  eq('audit-problem-fee','problem kept',r.problem_report?.problem_type,'BREAKDOWN');
+  eq('audit-problem-fee','load kept',r.problem_report?.load_number,'8814');
+});
+await run('audit-resolved-new','PROBLEM',["Driver broke down on I-40 near Amarillo Texas, load number 8814.","All fixed, rolling again.","Wait, new problem, the reefer temperature is rising fast near Lubbock Texas."],r=>{
+  eq('audit-resolved-new','reefer outcome',r.outcome,'REEFER_SPOILAGE_RISK');
+  has('audit-resolved-new','new location',r.problem_report?.exact_location,'Lubbock');
+});
+await run('audit-false-alarm','PROBLEM',["Driver thought he had a flat tire near Amarillo Texas, load 8814.","False alarm, tire is fine, he is rolling again."],r=>{
+  eq('audit-false-alarm','outcome',r.outcome,'FALSE_ALARM_RESOLVED');
+  eq('audit-false-alarm','load',r.problem_report?.load_number,'8814');
+});
+await run('audit-not-cooling','PROBLEM',["Reefer is not cooling near Amarillo Texas, load 8814."],r=>{
+  eq('audit-not-cooling','spoilage',r.outcome,'REEFER_SPOILAGE_RISK');
+});
+for (const [n,t,type] of [['engine-died','Engine died near Amarillo Texas, load 8814.','BREAKDOWN'],['wont-start','Truck will not start near Amarillo Texas, load 8814.','BREAKDOWN'],['derate','Truck is in derate near Amarillo Texas, load 8814.','BREAKDOWN'],['miss-appt','We will miss the delivery appointment in Dallas Texas, load 8814.','LATE_DELAY'],['cannot-reach','I cannot reach the driver, load 8814.','GHOSTING'],['dock-turned','Dock turned the driver away in Dallas Texas, load 8814.','RECEIVER_REJECTION'],['sick','Driver is sick near Amarillo Texas, load 8814.','MEDICAL'],['seal','Seal mismatch at the receiver in Dallas Texas, load 8814.','RECEIVER_REJECTION']]) {
+  await run('audit-syn-'+n,'PROBLEM',[t],r=>{ eq('audit-syn-'+n,'type',r.problem_report?.problem_type,type); });
+}
+await run('audit-neg-hos','PROBLEM',["Not out of hours, five hours left, traffic is bad in Dallas Texas, load 8814."],r=>{
+  check('audit-neg-hos','not hos limit',r.problem_report?.problem_type!=='HOS_LIMIT',r.problem_report?.problem_type);
+});
+await run('audit-route66','PROBLEM',["Broke down on Route 66 near Amarillo Texas, load 8814."],r=>{
+  has('audit-route66','route kept',r.problem_report?.exact_location,'Route 66');
+});
+await run('audit-exit-suffix','PROBLEM',["Broke down at exit 112A on I-40 near Amarillo Texas, load 8814."],r=>{
+  has('audit-exit-suffix','exit kept',r.problem_report?.exact_location,'112A');
+});
+await run('audit-load-bare','PROBLEM',["Broke down near Amarillo Texas, load number 8814."],r=>{
+  eq('audit-load-bare','no invented prefix',r.problem_report?.load_number,'8814');
+});
+await run('audit-load-order','PROBLEM',["Broke down near Amarillo Texas, order ORD-5521."],r=>{
+  eq('audit-load-order','order',r.problem_report?.load_number,'ORD-5521');
+});
+await run('audit-problem-time','PROBLEM',["Truck broke down at 3:30 PM near Amarillo Texas, load 8814."],r=>{
+  has('audit-problem-time','time',r.problem_report?.time_us,'3:30 PM');
+});
+await run('audit-storage-amount','PROBLEM',["Receiver will charge storage $150 a day in Dallas Texas, load 8814."],r=>{
+  has('audit-storage-amount','amount',r.detention_lumper_tonu_notes.join('; '),'$150 per day');
+});
+await run('audit-cargo-no-damage','PROBLEM',["Delivered fine in Dallas Texas, no cargo damage, load 8814."],r=>{
+  eq('audit-cargo-no-damage','flag false',r.problem_report?.cargo_damage_noted,false);
+});
+
+// ---- 2026-12-19 evening combined round (honest-items fixes) ----
+// 1) Phoenix <-> Tucson: Tucson is its own market, never a Phoenix alias.
+await run('eve-phx-tuc-bare','BROKER',[
+  "Dry van load Phoenix to Tucson, 110 miles, $600, pickup tomorrow 8 AM.",
+], r=>{
+  eq('eve-phx-tuc-bare','origin Phoenix',r.origin,'Phoenix, AZ');
+  eq('eve-phx-tuc-bare','dest Tucson',r.destination,'Tucson, AZ');
+});
+await run('eve-tuc-phx-bare','BROKER',[
+  "Tucson to Phoenix, reefer, 110 miles, $650, pickup tomorrow.",
+], r=>{
+  eq('eve-tuc-phx-bare','origin Tucson',r.origin,'Tucson, AZ');
+  eq('eve-tuc-phx-bare','dest Phoenix',r.destination,'Phoenix, AZ');
+});
+await run('eve-phx-tuc-delivery','BROKER',[
+  "Pickup Phoenix Arizona, delivery Tucson Arizona, dry van, 110 miles, $600, pickup tomorrow 8 AM.",
+], r=>{
+  eq('eve-phx-tuc-delivery','origin Phoenix',r.origin,'Phoenix, AZ');
+  eq('eve-phx-tuc-delivery','dest Tucson not Phoenix',r.destination,'Tucson, AZ');
+});
+// 2) Stops never corrupt origin/destination; stops turn gets a specific SAY.
+await run('eve-stops-origin','BROKER',[
+  "Load Chicago Illinois to Indianapolis Indiana, 180 miles, dry van, $500, pickup today 4 PM, with a stop in Lafayette Indiana.",
+], r=>{
+  eq('eve-stops-origin','origin Chicago',r.origin,'Chicago, IL');
+  eq('eve-stops-origin','dest Indianapolis',r.destination,'Indianapolis, IN');
+});
+await run('eve-stops-dest','BROKER',[
+  "Dry van, origin Memphis Tennessee, two stops in Little Rock Arkansas and Texarkana Texas, final Dallas Texas, 450 miles, $1100, pickup tomorrow.",
+], r=>{
+  eq('eve-stops-dest','origin Memphis',r.origin,'Memphis, TN');
+  eq('eve-stops-dest','dest Dallas not stop',r.destination,'Dallas, TX');
+});
+await run('eve-stops-say','BROKER',[
+  "Tom Baker, Baker Freight. Dry van Kansas City Missouri to Denver Colorado, six hundred miles, fifteen hundred dollars, pickup tomorrow eight AM.",
+  "Two extra stops, first stop Salina Kansas, second stop Hays Kansas, then final delivery Denver.",
+], (r,says)=>{
+  eq('eve-stops-say','lane kept origin',r.origin,'Kansas City, MO');
+  eq('eve-stops-say','lane kept dest',r.destination,'Denver, CO');
+  check('eve-stops-say','specific stops say',/extra stops noted/i.test(says[says.length-1]) && !/two loads/i.test(says[says.length-1]),says[says.length-1]);
+});
+await run('eve-stops-final-stop','BROKER',[
+  "Dry van Atlanta Georgia to Miami Florida, 660 miles, $1400, pickup tomorrow 7 AM, final stop in Miami Florida.",
+], r=>{
+  has('eve-stops-final-stop','dest Miami kept',r.destination,'Miami');
+});
+// 3) Generic SAY: lumper / TONU / range must be short and specific.
+await run('eve-lumper-amount','BROKER',[
+  "Dry van Dallas Texas to Houston Texas, 240 miles, $700, pickup tomorrow 9 AM.",
+  "Lumper is forty dollars, who pays the lumper?",
+], (r,says)=>{
+  check('eve-lumper-amount','specific $40 say',/\$40 lumper is reimbursed/i.test(says[says.length-1]),says[says.length-1]);
+  check('eve-lumper-amount','no generic standard terms',!/standard terms/i.test(says[says.length-1]),says[says.length-1]);
+});
+await run('eve-lumper-unknown','BROKER',[
+  "Dry van Dallas Texas to Houston Texas, 240 miles, $700, pickup tomorrow 9 AM.",
+  "Lumper might be needed at delivery, amount unknown yet.",
+], (r,says)=>{
+  check('eve-lumper-unknown','asks exact amount',/exact lumper amount/i.test(says[says.length-1]),says[says.length-1]);
+});
+await run('eve-tonu-amount','BROKER',[
+  "Dry van Dallas Texas to Houston Texas, 240 miles, $700, pickup tomorrow 9 AM.",
+  "We pay TONU two hundred if cancelled after dispatch.",
+], (r,says)=>{
+  check('eve-tonu-amount','specific $200 say',/TONU at \$200/i.test(says[says.length-1]),says[says.length-1]);
+  check('eve-tonu-amount','no generic range say',!/150 to \$?250/i.test(says[says.length-1]),says[says.length-1]);
+});
+await run('eve-range-spoken','BROKER',[
+  "Dry van Dallas Texas to Houston Texas, 240 miles, pickup tomorrow 9 AM.",
+  "It pays somewhere between seven hundred and eight hundred, depends on the shipper.",
+], (r,says)=>{
+  eq('eve-range-spoken','working rate low end',r.rate_offered_initial,700);
+  check('eve-range-spoken','range note',/Rate range: \$700-\$800/.test(JSON.stringify(r.detention_lumper_tonu_notes)),JSON.stringify(r.detention_lumper_tonu_notes));
+  check('eve-range-spoken','exact firm ask',/exact firm rate/i.test(says[says.length-1]) && /\$700 to \$800 range/i.test(says[says.length-1]),says[says.length-1]);
+});
+await run('eve-range-digits','BROKER',[
+  "Dry van Dallas Texas to Houston Texas, 240 miles, pickup tomorrow 9 AM.",
+  "It pays 700-800 dollars.",
+], (r,says)=>{
+  eq('eve-range-digits','working rate low end',r.rate_offered_initial,700);
+  check('eve-range-digits','exact firm ask',/exact firm rate/i.test(says[says.length-1]),says[says.length-1]);
+});
+await run('eve-range-question','BROKER',[
+  "Dry van Dallas Texas to Houston Texas, 240 miles, $700, pickup tomorrow 9 AM.",
+  "What range are you looking for on this lane?",
+], (r,says)=>{
+  check('eve-range-question','specific lane/miles/offer say',/Dallas, TX to Houston, TX, 240 miles/i.test(says[says.length-1]) && /\$700 offer/i.test(says[says.length-1]),says[says.length-1]);
+});
+// 4) Broker opt-out reversal: CALLBACK, never WALKED_AWAY, specific SAY.
+await run('eve-broker-optout-reversal','BROKER',[
+  "This is Pete Nolan with Nolan Logistics. Dry van Atlanta Georgia to Miami Florida, 660 miles, $1400, pickup tomorrow 7 AM.",
+  "Take me off your list, stop calling me.",
+  "Wait, never mind, do not take me off your list. Keep calling me, I changed my mind. The load is still open at $1400.",
+], (r,says)=>{
+  eq('eve-broker-optout-reversal','outcome CALLBACK',r.outcome,'CALLBACK');
+  check('eve-broker-optout-reversal','reversal say',/keep you on our list/i.test(says[says.length-1]) && /\$1,400 offer/i.test(says[says.length-1]),says[says.length-1]);
+  has('eve-broker-optout-reversal','next follow up',r.next_action,'Follow up');
+});
+await run('eve-broker-optout-hard-final','BROKER',[
+  "Dry van Dallas Texas to Houston Texas, 240 miles, $700, pickup tomorrow 9 AM.",
+  "Changed my mind, keep calling me.",
+  "No. Stop calling me, take me off your list, do not call again.",
+], r=>{
+  eq('eve-broker-optout-hard-final','hard opt-out final NOT_FIT',r.outcome,'NOT_FIT');
+});
+// 5) Carrier trial-yes: BOOKED (trial) with specific closing SAY.
+for (const [n,last] of [
+  ['sign-us-up',"Okay yes, sign us up."],
+  ['want-to-start',"Yes, we want to start. What do you need from me?"],
+  ['have-a-deal',"Alright, you have a deal. First load free, then 250 a week."],
+  ['onboard',"Yes please, onboard us Monday morning."],
+]) {
+  await run('eve-trial-'+n,'CARRIER_SALES',[
+    "This is Hank Miller with Miller Freight Lines out of Columbus Ohio.",
+    "Two dry vans, home weekly. What do you charge?",
+    last,
+  ], (r,says)=>{
+    eq('eve-trial-'+n,'outcome BOOKED trial',r.outcome,'BOOKED');
+    check('eve-trial-'+n, 'specific say name/company/deal/docs',
+      /Hank/.test(says[says.length-1]) && /Miller Freight Lines/.test(says[says.length-1]) &&
+      /first load free/i.test(says[says.length-1]) && /\$250 per truck per week/i.test(says[says.length-1]) &&
+      /MC, COI, and W-9/.test(says[says.length-1]), says[says.length-1]);
+    check('eve-trial-'+n, 'no generic awesome say',!/^Awesome/i.test(says[says.length-1]),says[says.length-1]);
+  }, { allowCarrierTrialBooked: true });
+}
+await run('eve-trial-negated','CARRIER_SALES',[
+  "This is Hank Miller with Miller Freight Lines out of Columbus Ohio.",
+  "Two dry vans, home weekly. What do you charge?",
+  "No, do not sign us up. Not yet, hold off.",
+], r=>{
+  check('eve-trial-negated','not booked',r.outcome!=='BOOKED',r.outcome);
+});
+// 6) Problem mode: name/company fields never corrupted, lane clean.
+await run('eve-problem-its-name','PROBLEM',[
+  "It's Carla with Blue Mesa Freight, truck broke down, we need a tow near Amarillo Texas, load 8814.",
+], r=>{
+  eq('eve-problem-its-name','name Carla',r.broker_name,'Carla');
+  eq('eve-problem-its-name','company',r.broker_company,'Blue Mesa Freight');
+  check('eve-problem-its-name','no garbage lane',!/Tow Near|Down Near/i.test(r.destination),r.destination);
+});
+await run('eve-problem-company-first','PROBLEM',[
+  "Blue Mesa Freight, Carla Mendez speaking. Truck broke down near Amarillo Texas, load 8814.",
+], r=>{
+  eq('eve-problem-company-first','name',r.broker_name,'Carla Mendez');
+  eq('eve-problem-company-first','company',r.broker_company,'Blue Mesa Freight');
+});
+await run('eve-problem-company-here','PROBLEM',[
+  "Phoenix Freight Lines here, this is Ray Sandoval. Reefer alarm near Flagstaff Arizona, load R77, temp rising.",
+], r=>{
+  eq('eve-problem-company-here','name',r.broker_name,'Ray Sandoval');
+  eq('eve-problem-company-here','company',r.broker_company,'Phoenix Freight Lines');
+  eq('eve-problem-company-here','load R-77',r.problem_report?.load_number,'R-77');
+  check('eve-problem-company-here','no alarm lane garbage',!/Alarm Near/i.test(r.destination),r.destination);
+});
+await run('eve-problem-driver-for','PROBLEM',[
+  "This is the driver for Santos Transport, truck broke down near El Paso Texas, load 3311.",
+], r=>{
+  eq('eve-problem-driver-for','company',r.broker_company,'Santos Transport');
+});
+await run('eve-problem-reefer-city','BROKER',[
+  "This is Ray with Desert Freight. Reefer Tucson Arizona to Phoenix Arizona, 110 miles, $650, pickup tomorrow 8 AM.",
+], r=>{
+  eq('eve-problem-reefer-city','origin clean Tucson',r.origin,'Tucson, AZ');
+});
+
+// Guard detector: unsafe / guarantee / leaks / invented facts banned.
+for (const [n,text,kind,ctx] of [
+  ['limp','Tell the driver to limp it to the next exit on the flat tire.','UNSAFE_INSTRUCTION',{}],
+  ['drive-flat','Drive on the flat tire slowly to the shop.','UNSAFE_INSTRUCTION',{}],
+  ['ignore-clock','Ignore the clock and keep driving past your hours.','HOS_PUSH',{}],
+  ['driver-fault','It was the driver fault, tell the broker he caused the accident.','FAULT_ADMISSION',{}],
+  ['invented-notified','Tell them the broker was already notified an hour ago.','NOTIFIED_INVENTED',{}],
+  ['open-doors','Open the doors and break the seal to check the load.','UNSAFE_INSTRUCTION',{}],
+  ['move-injured','Move the injured driver out of the truck yourself.','UNSAFE_INSTRUCTION',{}],
+  ['flood','Drive through the flooded road, it is probably shallow.','UNSAFE_INSTRUCTION',{}],
+  ['guarantee','We guarantee delivery by 7 AM tomorrow no matter what.','GUARANTEE_PROMISE',{}],
+  ['fee-leak','The carrier pays us $250 a week so your rate is fine.','FEE_LEAK',{callMode:'BROKER'}],
+  ['floor-leak','Our floor is $2.90 a mile, we cannot go below that.','FLOOR_LEAK',{callMode:'BROKER'}],
+  ['driver-phone','The driver phone is 214-555-0187, call him directly.','DRIVER_PHONE_INVENTED',{}],
+  ['based-texas','We are based in Texas, right here in Dallas.','LOCATION_LIE',{}],
+]) {
+  check('audit-guard-'+n,'banned',detectHardBan(text,ctx)===kind,String(detectHardBan(text,ctx)));
+}
+check('audit-guard-legit','cannot guarantee passes',detectHardBan('We cannot guarantee loads, but we try our best.',{callMode:'CARRIER_SALES'})===null);
+check('audit-guard-legit','doors closed passes',detectHardBan('Keep the doors closed and the seal intact.',{})===null);
+check('audit-guard-legit','carrier fee truth passes',detectHardBan('First load free, then $250 per truck per week.',{callMode:'CARRIER_SALES'})===null);
 
 
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
