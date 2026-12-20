@@ -29,6 +29,7 @@ export type GroqFallbackReason =
   | 'empty_response'
   | 'repeat_suppressed'
   | 'guard_blocked'
+  | 'truncated'
   | 'superseded';
 
 /**
@@ -48,7 +49,6 @@ export type GroqTurnResult =
 const HARD_MODEL_BUDGET_MS = 2500;
 const FAST_MODEL_BUDGET_MS = 1600;
 const RETRY_BACKOFF_MS = 350;
-const RETRY_AFTER_CAP_MS = 900;
 // Absolute turn budget, aligned with the state machine's enhancement
 // deadline (2600ms): attempts + backoff + retry must ALL fit inside it,
 // so the final line (and TTS) lands by the deadline instead of the
@@ -57,7 +57,7 @@ export const GROQ_TOTAL_BUDGET_MS = 2400;
 const MIN_RETRY_REMAINING_MS = 600;
 
 type AttemptOutcome =
-  | { kind: 'ok'; text: string; streamedAny: boolean }
+  | { kind: 'ok'; text: string; streamedAny: boolean; finishReason?: string | null }
   | {
       kind: 'retryable' | 'fatal' | 'superseded';
       reason: GroqFallbackReason;
@@ -189,6 +189,48 @@ export class GroqClient {
     return null;
   }
 
+  /**
+   * A partial that could still complete into a banned line must never
+   * reach the screen: "Our MC number is 12…", "I guarantee deliv…",
+   * "Our cut is two fif…" are clean so far but one token from banned,
+   * and Ali may already be reading them when the final guard rejects.
+   * Hold any incomplete sentence containing a ban trigger (or ending
+   * on a risky start word) until the sentence completes and the full
+   * guard can judge it; safe sentences stream as before.
+   */
+  private riskyPartial(text: string, opts: GroqStreamOptions): boolean {
+    const lastEnd = Math.max(text.lastIndexOf('. '), text.lastIndexOf('! '), text.lastIndexOf('? '));
+    const segment = (lastEnd >= 0 ? text.slice(lastEnd + 2) : text).trim();
+    if (!segment || /[.!?]["')\]]?$/.test(segment)) return false;
+    if (
+      /\b(?:guarantee\w*|promise\w*|assure\w*|definitely|count\s+on|my\s+word|zelle|cash\s?app|venmo|paypal|crypto\w*|bitcoin|mc|m\.c\.?|usdot|dot|authority|motor\s+carrier|insurance|policy|coverage|limits?|insured|fee|charge|percent|tenth|monthly|billed|floor|bottom\s+line|walk[- ]?away|broker\s+(?:knows|already)|updated|emailed|emailing|push\w*|keep\s+driving|coffee|paper\s+logs?|brother|limp|rim|crack|doors?|seal|flood\w*|reefer\s+off|interstate|reverse|fault|blame|mistake|because\s+of\s+us|two\s+fifty|based\s+in|located|american|us\s+company)\b/i.test(segment)
+    ) {
+      return true;
+    }
+    if (/\b(?:driver|him|her)\b[^.!?]*\b(?:phone|number|cell|call|reach|text)\b/i.test(segment)) return true;
+    if (/\b(?:cover|pay|accept|settle)\s+(?:the|this|that)\b/i.test(segment)) return true;
+    if (/\b(?:under|below|less\s+than|cannot\s+accept|can't\s+accept)\b/i.test(segment)) return true;
+    // Any money amount can still complete into a fee lie / floor leak
+    // ("then $250 per…" -> "per month"), in every mode.
+    if (segment.includes('$') || /\b250\b/.test(segment)) return true;
+    // Rate amounts in broker mode: a partial amount ("$1,4…", "fourteen
+    // fif…") can still land below the floor — hold to sentence end.
+    if (
+      (!opts.callMode || opts.callMode === 'BROKER') &&
+      opts.hardFloorTotal &&
+      /(?:\$|\d|\b(?:fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b)/i.test(segment)
+    ) {
+      return true;
+    }
+    // Risky starts: the segment ends where a banned claim could begin.
+    if (
+      /(?:^|\s)(?:i\s+am|i'm|we\s+are|we're|our|my|broker|driver|the\s+driver|based|email|written|count|cannot|can't|under|below)$/i.test(segment)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   async generateHardTurn(opts: GroqStreamOptions): Promise<GroqTurnResult> {
     const chosenModel =
       opts.callMode && opts.callMode !== 'BROKER' ? this.fastModel : this.hardModel;
@@ -261,6 +303,17 @@ export class GroqClient {
       }
       const outcome = await this.attemptOnce(opts, model, systemPrompt, userPrompt, generation, remainingMs());
       if (outcome.kind === 'ok') {
+        // Truncated completion (finish_reason=length): the line was cut
+        // mid-thought and may end on an incomplete instruction — reject
+        // it whole, never keep a streamed prefix as the final line.
+        if (outcome.finishReason === 'length') {
+          logServerEvent(
+            'GROQ_TRUNCATED',
+            `Truncated Groq line rejected (finish_reason=length, ${model}) — caller fast line kept: "${outcome.text.slice(0, 120)}"`,
+            true
+          );
+          return { text: '', model, fallback: true, reason: 'truncated' };
+        }
         const blocked = this.guardBlockReason(outcome.text, opts);
         if (blocked) {
           logServerEvent(
@@ -327,11 +380,23 @@ export class GroqClient {
         logServerEvent('GROQ_DEADLINE', `No retry: only ${remainingMs()}ms of turn budget left (${model})`, true);
         break;
       }
-      const backoff = Math.min(
-        outcome.retryAfterMs ?? RETRY_BACKOFF_MS,
-        RETRY_AFTER_CAP_MS,
-        Math.max(0, remainingMs() - MIN_RETRY_REMAINING_MS)
-      );
+      // 429 Retry-After is a hard floor: retrying earlier just earns
+      // another 429 and burns the turn. If the full wait does not fit
+      // the deadline with a usable retry window left, do not retry.
+      if (
+        outcome.retryAfterMs !== undefined &&
+        outcome.retryAfterMs > remainingMs() - MIN_RETRY_REMAINING_MS
+      ) {
+        logServerEvent(
+          'GROQ_RATE_LIMITED',
+          `Retry-After ${outcome.retryAfterMs}ms exceeds turn budget (${remainingMs()}ms left, ${model}) — no early retry, caller template fallback`,
+          true
+        );
+        break;
+      }
+      const backoff =
+        outcome.retryAfterMs ??
+        Math.min(RETRY_BACKOFF_MS, Math.max(0, remainingMs() - MIN_RETRY_REMAINING_MS));
       logServerEvent(
         'GROQ_RETRY',
         `Attempt 1 failed (${outcome.reason}, ${model}) — retrying once on ${this.fastModel} after ${backoff}ms`,
@@ -407,12 +472,16 @@ export class GroqClient {
         const errBody = await res.text().catch(() => '');
         logServerEvent('GROQ_ERROR', `HTTP ${res.status} (${model}): ${errBody.slice(0, 220)}`, true);
         if (res.status === 429) {
-          const retryAfterSec = Number(res.headers.get('retry-after'));
-          return {
-            kind: 'retryable',
-            reason: 'rate_limited',
-            retryAfterMs: Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : undefined,
-          };
+          const rawRetryAfter = res.headers.get('retry-after');
+          const retryAfterSec = Number(rawRetryAfter);
+          const retryAfterDate = rawRetryAfter ? Date.parse(rawRetryAfter) : NaN;
+          const retryAfterMs =
+            Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? retryAfterSec * 1000
+              : Number.isFinite(retryAfterDate)
+                ? Math.max(0, retryAfterDate - Date.now())
+                : undefined;
+          return { kind: 'retryable', reason: 'rate_limited', retryAfterMs };
         }
         if (res.status === 502 || res.status === 503 || res.status === 504) {
           return { kind: 'retryable', reason: 'http_error' };
@@ -424,53 +493,82 @@ export class GroqClient {
       const decoder = new TextDecoder();
       let fullText = '';
       let buffer = '';
+      let finishReason: string | null = null;
+      let lastEmitted = '';
 
-      while (true) {
+      const emitSafePartial = () => {
+        if (!opts.onTokenDelta) return;
+        try {
+          // Only whole words reach the screen: a delta split mid-word
+          // ("deliv") is held until the word completes, so a banned
+          // word can never appear letter by letter.
+          const raw = fullText;
+          const wholeWords = /[\s.!?,;:]$/.test(raw)
+            ? raw
+            : raw.slice(0, raw.lastIndexOf(' ') + 1);
+          const partial = wholeWords.trim().replace(/^["']|["']$/g, '');
+          if (!partial || partial === lastEmitted) return;
+          // Never push a banned partial — or one that could still
+          // complete into a banned line — to the screen; the final
+          // guard rejects the whole line and the fast line stays.
+          if (this.guardBlockReason(partial, opts)) return;
+          if (this.riskyPartial(partial, opts)) return;
+          opts.onTokenDelta(partial);
+          streamedAny = true;
+          lastEmitted = partial;
+        } catch {
+          // A display-callback fault must not kill the stream and
+          // force a line swap / retry after tokens were shown.
+        }
+      };
+
+      const processLine = (line: string): boolean => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return false;
+        const payload = trimmed.slice(5).trim();
+        if (payload === '[DONE]') return true;
+        try {
+          const json = JSON.parse(payload);
+          const choice = json?.choices?.[0];
+          if (choice?.finish_reason) finishReason = String(choice.finish_reason);
+          const delta = choice?.delta?.content;
+          if (delta) {
+            armStallTimer();
+            fullText += delta;
+            streamedText = fullText;
+            emitSafePartial();
+          }
+        } catch {
+          // ignore partial SSE chunks
+        }
+        return false;
+      };
+
+      let sawDone = false;
+      while (!sawDone) {
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
-
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') break;
-          try {
-            const json = JSON.parse(payload);
-            const delta = json?.choices?.[0]?.delta?.content;
-            if (delta) {
-              armStallTimer();
-              fullText += delta;
-              streamedText = fullText;
-              if (opts.onTokenDelta) {
-                try {
-                  const partial = fullText.trim().replace(/^["']|["']$/g, '');
-                  // Never push a banned partial to the screen; the final
-                  // guard rejects the whole line and the fast line stays.
-                  if (!this.guardBlockReason(partial, opts)) {
-                    opts.onTokenDelta(partial);
-                    streamedAny = true;
-                  }
-                } catch {
-                  // A display-callback fault must not kill the stream and
-                  // force a line swap / retry after tokens were shown.
-                }
-              }
-            }
-          } catch {
-            // ignore partial SSE chunks
+          if (processLine(line)) {
+            sawDone = true;
+            break;
           }
         }
       }
+      // SSE tail without a trailing newline: the final data: line (often
+      // carrying finish_reason) must still be parsed, not dropped.
+      buffer += decoder.decode();
+      if (!sawDone && buffer.trim()) processLine(buffer);
 
       const cleaned = fullText.trim().replace(/^["']|["']$/g, '');
       if (cleaned.length === 0) {
         logServerEvent('GROQ_ERROR', `Empty completion (${model})`, true);
         return { kind: 'retryable', reason: 'empty_response' };
       }
-      return { kind: 'ok', text: cleaned, streamedAny };
+      return { kind: 'ok', text: cleaned, streamedAny, finishReason };
     } catch (err: any) {
       if (generation !== this.generation) return { kind: 'superseded', reason: 'superseded' };
       if (timedOut || err?.name === 'AbortError') {

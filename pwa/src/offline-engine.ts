@@ -69,7 +69,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
 
   if (callMode === 'EMERGENCY') {
     const say = /\b(rejected|refused)\b/i.test(lower)
-      ? 'Keep the truck at the dock until we get the written rejection reason, seal photo, and BOL notation. I am emailing the broker now.'
+      ? 'Keep the truck at the dock until we get the written rejection reason, seal photo, and BOL notation. Written notice goes to the broker after this call.'
       : 'First: is everyone safe and has 911 been called? Send the exact location right now and I will put written notice to the broker.';
     return {
       session_id: sessionId,
@@ -103,6 +103,55 @@ function evaluateOfflineBrowserTurnInternal(params: {
       streaming: false,
       offline_mode: true,
       offline_reason: 'OFFLINE MODE — Emergency local guide active',
+      last_transcript: text,
+    };
+  }
+
+  // Goodbye/closing is answered immediately (EMERGENCY safety above
+  // still wins) — never fall through to lane/rate or problem-discovery
+  // questions on a plain "bye" (wrong final line).
+  if (
+    /\b(good ?bye|bye(?:[- ]bye)?|talk (?:to you )?(?:soon|later)|catch you later|have a (?:great|nice|wonderful|good) (?:day|afternoon|evening|night)|take care|gotta go|that'?s all(?: for now)?)\b/i.test(
+      text
+    ) &&
+    !/\?/.test(text)
+  ) {
+    return {
+      session_id: sessionId,
+      call_mode: callMode,
+      stage: 'CLOSING',
+      say_this:
+        callMode === 'CARRIER_SALES'
+          ? 'Thank you for your time today — feel free to reach out anytime. Drive safe!'
+          : callMode === 'PROBLEM'
+            ? 'Thank you — please stay parked safely, and I will follow up with the next update shortly.'
+            : 'Thank you so much — I appreciate your time. Have a great day!',
+      why_ur: 'Goodbye par warm simple line bolo',
+      decision_badge: 'WARM GOODBYE (OFFLINE)',
+      rate_badge: null,
+      dead_area_warning: null,
+      tz_display: null,
+      broker_memory_banner: null,
+      missing_profile_flag: null,
+      accessorial_alert: null,
+      callback_logged: null,
+      facts: {
+        origin: '—',
+        destination: '—',
+        equipment: equip,
+        loaded_miles: null,
+        deadhead_miles: 0,
+        broker_offer: null,
+        target_counter: null,
+        floor_total: null,
+        broker_name: '',
+        broker_company: '',
+      },
+      path_type: 'OFFLINE_FALLBACK',
+      latency_ms: 3,
+      streaming: false,
+      offline_mode: true,
+      offline_reason: 'OFFLINE MODE — Local Browser Engine active',
       last_transcript: text,
     };
   }
@@ -146,52 +195,6 @@ function evaluateOfflineBrowserTurnInternal(params: {
     };
   }
 
-  // Goodbye/closing is answered immediately in every mode — never fall
-  // through to lane/rate questions on a plain "bye" (wrong final line).
-  if (
-    /\b(good ?bye|bye(?:[- ]bye)?|talk (?:to you )?(?:soon|later)|catch you later|have a (?:great|nice|wonderful|good) (?:day|afternoon|evening|night)|take care|gotta go|that'?s all(?: for now)?)\b/i.test(
-      text
-    ) &&
-    !/\?/.test(text)
-  ) {
-    return {
-      session_id: sessionId,
-      call_mode: callMode,
-      stage: 'CLOSING',
-      say_this:
-        callMode === 'CARRIER_SALES'
-          ? 'Thank you for your time today — feel free to reach out anytime. Drive safe!'
-          : 'Thank you so much — I appreciate your time. Have a great day!',
-      why_ur: 'Goodbye par warm simple line bolo',
-      decision_badge: 'WARM GOODBYE (OFFLINE)',
-      rate_badge: null,
-      dead_area_warning: null,
-      tz_display: null,
-      broker_memory_banner: null,
-      missing_profile_flag: null,
-      accessorial_alert: null,
-      callback_logged: null,
-      facts: {
-        origin: '—',
-        destination: '—',
-        equipment: equip,
-        loaded_miles: null,
-        deadhead_miles: 0,
-        broker_offer: null,
-        target_counter: null,
-        floor_total: null,
-        broker_name: '',
-        broker_company: '',
-      },
-      path_type: 'OFFLINE_FALLBACK',
-      latency_ms: 3,
-      streaming: false,
-      offline_mode: true,
-      offline_reason: 'OFFLINE MODE — Local Browser Engine active',
-      last_transcript: text,
-    };
-  }
-
   if (callMode === 'CARRIER_SALES') {
     let say = 'I work all week to keep your truck loaded — first load is free, then $250 per week. What lanes work best for you?';
     let why = 'Carrier offline mode: 1st load free + $250/wk pitch';
@@ -221,8 +224,11 @@ function evaluateOfflineBrowserTurnInternal(params: {
       why = 'Offline no-contract + cancel anytime';
       badge = 'CARRIER: NO CONTRACT';
     } else if (/\b(weekends|california|new york)\b/i.test(text)) {
-      say = 'Got it — weekends home and no California or New York stay locked in your profile. I only pitch matching loads.';
-      why = 'Offline lane preferences noted';
+      // Acknowledge only what was actually said: never invent the rest
+      // of the preference set or claim it is saved/locked in a profile
+      // the offline engine cannot write to.
+      say = 'Got it, thank you — I will keep that in mind and only pitch loads that match what you shared.';
+      why = 'Offline preference sirf acknowledge karo, invent/save claim mat karo';
       badge = 'CARRIER: PREFERENCES';
     } else if (/\b(pakistan|where.*calling|accent|trust|overseas)\b/i.test(text)) {
       say = "I'm based in Pakistan and work US hours on a US number. You approve every load, get the original rate con, zero money touches me, and cancel anytime.";
@@ -379,24 +385,38 @@ function evaluateOfflineBrowserTurnInternal(params: {
 
   if (/\bmc\b/i.test(text)) {
     const cleanCarrier =
-      profile.carrier_name && !/your\s*carrier/i.test(profile.carrier_name) ? profile.carrier_name.trim() : '';
-    const say = profile.mc_number
-      ? cleanCarrier
-        ? `Our MC number is ${profile.mc_number} under ${cleanCarrier}.`
-        : `Our MC number is ${profile.mc_number}.`
-      : 'Let me confirm that with my driver and call you right back in two minutes.';
+      profile.carrier_name &&
+      !/your\s*carrier|toolifyhub|gohar\s+dispatch/i.test(profile.carrier_name)
+        ? profile.carrier_name.trim()
+        : '';
+    // Bona fide gate, same as the server: an MC is only spoken with a
+    // real carrier name AND a signed dispatch agreement on file.
+    const mcSpeakable = Boolean(
+      profile.mc_number && cleanCarrier && profile.signed_dispatch_agreement === true
+    );
+    const say = mcSpeakable
+      ? `Our MC number is ${profile.mc_number} under ${cleanCarrier}.`
+      : 'Let me confirm that with my carrier and call you right back in two minutes.';
     return {
       session_id: sessionId,
       call_mode: 'BROKER' as const,
       stage: 'DISCOVERY',
       say_this: say,
-      why_ur: profile.mc_number ? `Apna MC# ${profile.mc_number} batao` : 'MC# profile mein khali hai!',
-      decision_badge: profile.mc_number ? `MC# ${profile.mc_number}` : 'MISSING MC# — STALL',
+      why_ur: mcSpeakable
+        ? `Apna MC# ${profile.mc_number} batao`
+        : 'MC bolne se pehle carrier name + signed agreement confirm karo!',
+      decision_badge: mcSpeakable ? `MC# ${profile.mc_number}` : 'MISSING MC# — STALL',
       rate_badge: null,
       dead_area_warning: deadWarning,
       tz_display: null,
       broker_memory_banner: null,
-      missing_profile_flag: profile.mc_number ? null : 'MISSING PROFILE: MC Number empty',
+      missing_profile_flag: mcSpeakable
+        ? null
+        : !profile.mc_number
+          ? 'MISSING PROFILE: MC Number empty'
+          : !cleanCarrier
+            ? 'MISSING PROFILE: Carrier legal name empty'
+            : 'MISSING PROFILE: Signed dispatch agreement required before speaking MC',
       accessorial_alert: null,
       callback_logged: null,
       facts: {
@@ -488,7 +508,7 @@ function evaluateOfflineBrowserTurnInternal(params: {
     const say =
       verdict === 'GOOD' && !deadMatch
         ? `Rate looks good. Before we lock it in, let me confirm: $${rate.toLocaleString()} all-in for ${miles.toLocaleString()} miles — and what is the pickup timezone?`
-        : `Thank you for the details — our truck is empty nearby and ready now. Can we do $${target.toLocaleString()} all-in?`;
+        : `Thank you for the details. Can we do $${target.toLocaleString()} all-in?`;
 
     return {
       session_id: sessionId,

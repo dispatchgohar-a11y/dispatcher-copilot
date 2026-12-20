@@ -37,28 +37,85 @@ export function formatDualClock(date: Date, usTz: string, usTzLabel: string): {
 const STATE_TZ: Record<string, { iana: string; label: string }> = {};
 for (const st of ['ohio','oh','pennsylvania','pa','new york','ny','georgia','ga','florida','fl','north carolina','nc','south carolina','sc','virginia','va','west virginia','wv','michigan','mi','indiana','in','kentucky','ky','tennessee east','maryland','md','delaware','de','new jersey','nj','connecticut','ct','massachusetts','ma','vermont','vt','new hampshire','nh','maine','me','rhode island','ri','district of columbia','dc']) STATE_TZ[st] = { iana: 'America/New_York', label: 'ET' };
 for (const st of ['illinois','il','wisconsin','wi','minnesota','mn','iowa','ia','missouri','mo','arkansas','ar','louisiana','la','mississippi','ms','alabama','al','tennessee','tn','kansas','ks','nebraska','ne','oklahoma','ok','texas','tx','north dakota','nd','south dakota','sd']) STATE_TZ[st] = { iana: 'America/Chicago', label: 'CT' };
-for (const st of ['colorado','co','wyoming','wy','montana','mt','new mexico','nm','utah','ut','arizona','az','idaho','id']) STATE_TZ[st] = { iana: 'America/Denver', label: 'MT' };
+for (const st of ['colorado','co','wyoming','wy','montana','mt','new mexico','nm','utah','ut','idaho','id']) STATE_TZ[st] = { iana: 'America/Denver', label: 'MT' };
+// Arizona does not observe DST: Phoenix is MST year-round.
+for (const st of ['arizona','az']) STATE_TZ[st] = { iana: 'America/Phoenix', label: 'MST' };
 for (const st of ['california','ca','oregon','or','washington','wa','nevada','nv']) STATE_TZ[st] = { iana: 'America/Los_Angeles', label: 'PT' };
 
+// Cities whose zone differs from their state's dominant zone (or from
+// the nearby-metro market inference): Knoxville TN is ET (TN dominant
+// CT), Pensacola FL is CT (FL dominant ET), El Paso TX is MT (TX
+// dominant CT), Gary IN is ET, Rapid City SD is MT (SD dominant CT),
+// Phoenix AZ is MST with no DST.
+const CITY_TZ: Record<string, { iana: string; label: string }> = {
+  knoxville: { iana: 'America/New_York', label: 'ET' },
+  chattanooga: { iana: 'America/New_York', label: 'ET' },
+  pensacola: { iana: 'America/Chicago', label: 'CT' },
+  'panama city': { iana: 'America/Chicago', label: 'CT' },
+  'el paso': { iana: 'America/Denver', label: 'MT' },
+  gary: { iana: 'America/Indiana/Indianapolis', label: 'ET' },
+  indianapolis: { iana: 'America/Indiana/Indianapolis', label: 'ET' },
+  'rapid city': { iana: 'America/Denver', label: 'MT' },
+  phoenix: { iana: 'America/Phoenix', label: 'MST' },
+  tucson: { iana: 'America/Phoenix', label: 'MST' },
+  mesa: { iana: 'America/Phoenix', label: 'MST' },
+};
+
+function cityTzFromLocationText(loc: string): { iana: string; label: string } | undefined {
+  const lower = ` ${(loc || '').toLowerCase().replace(/[^a-z ]+/g, ' ')} `;
+  for (const city of Object.keys(CITY_TZ).sort((a, b) => b.length - a.length)) {
+    if (lower.includes(` ${city} `)) return CITY_TZ[city];
+  }
+  return undefined;
+}
+
 function tzFromLocationText(loc: string): { iana: string; label: string } | undefined {
+  const city = cityTzFromLocationText(loc);
+  if (city) return city;
   const tail = (loc || '').split(',').pop()?.trim().toLowerCase() || '';
   if (STATE_TZ[tail]) return STATE_TZ[tail];
   const lower = ` ${(loc || '').toLowerCase()} `;
   for (const name of Object.keys(STATE_TZ).sort((a, b) => b.length - a.length)) {
     if (name.length > 2 && lower.includes(` ${name} `)) return STATE_TZ[name];
   }
+  // Bare state abbreviation without a comma: "near Columbus OH today",
+  // "I-75 exit 91 OH". Case-sensitive so ordinary words ("in", "or",
+  // "me") never read as states; ambiguous IN/OR/ME/OK need a comma or
+  // end-of-text position.
+  const commaAbbrev = (loc || '').match(/,\s*([A-Z]{2})\b/);
+  if (commaAbbrev && STATE_TZ[commaAbbrev[1].toLowerCase()]) {
+    return STATE_TZ[commaAbbrev[1].toLowerCase()];
+  }
+  const abbrevTokens = (loc || '').match(/\b[A-Z]{2}\b/g) || [];
+  for (const tok of [...abbrevTokens].reverse()) {
+    const key = tok.toLowerCase();
+    if (!STATE_TZ[key]) continue;
+    if (['in', 'or', 'me', 'ok', 'hi'].includes(key)) continue;
+    return STATE_TZ[key];
+  }
+  const endAbbrev = (loc || '').trim().match(/\b([A-Z]{2})$/);
+  if (endAbbrev && STATE_TZ[endAbbrev[1].toLowerCase()]) {
+    return STATE_TZ[endAbbrev[1].toLowerCase()];
+  }
   return undefined;
 }
 
-// Hard bans in any driver-details draft: no tools-site brand, no LLC, no wrong
+// Hard bans in any driver-details draft: no tools-site brand, no Gohar
+// Dispatch LLC (carrier legal-name LLC is preserved verbatim), no wrong
 // dispatch email (reversed-name gmail / yourcarrier.com), no undefined/null
 // fragments ("undefinedft"), and no booking claim before acceptance.
-function sanitizeDraftField(raw: unknown): string {
-  return String(raw ?? '')
+function sanitizeDraftField(raw: unknown, opts: { preserveLlc?: boolean } = {}): string {
+  // Newlines never survive a draft field: a lane/name containing a line
+  // break would inject fake headers/lines into the email draft.
+  let out = String(raw ?? '')
+    .replace(/[\r\n\u2028\u2029]+/g, ' ')
     .replace(/\bgohar[d]ispatch@gmail\.com\b/gi, 'dispatchgohar@gmail.com')
     .replace(/\S*yourcarrier\.com\S*/gi, 'dispatchgohar@gmail.com')
-    .replace(/toolify[h]ub(?:\.tools)?/gi, '')
-    .replace(/,?\s*\bLLC\b\.?/gi, '')
+    .replace(/toolify[h]ub(?:\.tools)?/gi, '');
+  // The carrier's legal name keeps its LLC verbatim ("ABC Trucking LLC"
+  // is the rate-con name); only Gohar Dispatch must never gain an LLC.
+  if (!opts.preserveLlc) out = out.replace(/,?\s*\bLLC\b\.?/gi, '');
+  return out
     .replace(/\b(?:undefined|null|NaN)\b/gi, '')
     .replace(/\s{2,}/g, ' ')
     .replace(/\s+([,.])/g, '$1')
@@ -81,7 +138,7 @@ export function buildDriverDetailsEmail(facts: CallFacts, profile: CarrierProfil
   const legalCarrier =
     !rawCarrier || /your\s*carrier|toolify[h]ub|gohar\s+dispatch/i.test(rawCarrier)
       ? '[MISSING - ADD CARRIER LEGAL NAME]'
-      : sanitizeDraftField(rawCarrier) || '[MISSING - ADD CARRIER LEGAL NAME]';
+      : sanitizeDraftField(rawCarrier, { preserveLlc: true }) || '[MISSING - ADD CARRIER LEGAL NAME]';
   const rawEmail = (profile.dispatch_email || '').trim();
   const dispatchEmail =
     !rawEmail ||
@@ -137,7 +194,7 @@ export function buildDriverDetailsEmail(facts: CallFacts, profile: CarrierProfil
     .replace(/\bgohar[d]ispatch@gmail\.com\b/gi, 'dispatchgohar@gmail.com')
     .replace(/\S*yourcarrier\.com\S*/gi, 'dispatchgohar@gmail.com')
     .replace(/toolify[h]ub(?:\.tools)?/gi, '')
-    .replace(/,?\s*\bLLC\b\.?/gi, '')
+    .replace(/(gohar\s+dispatch),?\s+LLC\b\.?/gi, '$1')
     .replace(/\b(?:undefined|null|NaN)ft\b/gi, '')
     .replace(/\(\s*\)/g, '')
     .replace(/[ \t]{2,}/g, ' ');
@@ -168,15 +225,37 @@ export function createCallReport(params: {
     marketColor,
     carrierDecisionFlag = null,
   } = params;
-  let usTz = (!facts.tz_confirmed && facts.origin_market?.tz) || facts.pickup_tz_iana || facts.origin_market?.tz || 'America/Chicago';
-  let usLabel = (!facts.tz_confirmed && facts.origin_market?.tz_label) || facts.pickup_tz_label || facts.origin_market?.tz_label || 'CT';
+  // Split-zone city in the origin text (Knoxville TN, El Paso TX,
+  // Phoenix AZ…) beats market inference; a confirmed spoken pickup
+  // timezone still wins over both.
+  const originCityTz = cityTzFromLocationText(facts.origin_text || '');
+  let usTz =
+    (facts.tz_confirmed && facts.pickup_tz_iana) ||
+    originCityTz?.iana ||
+    (!facts.tz_confirmed && facts.origin_market?.tz) ||
+    facts.pickup_tz_iana ||
+    facts.origin_market?.tz ||
+    'America/Chicago';
+  let usLabel =
+    (facts.tz_confirmed && facts.pickup_tz_label) ||
+    originCityTz?.label ||
+    (!facts.tz_confirmed && facts.origin_market?.tz_label) ||
+    facts.pickup_tz_label ||
+    facts.origin_market?.tz_label ||
+    'CT';
   if (facts.call_mode === 'PROBLEM' || facts.call_mode === 'EMERGENCY') {
     // Problem clock follows the spoken delivery timezone / destination,
     // never the unconfirmed CT default ("delivery 8 AM ET" is not 8 AM CT).
     const locTz = tzFromLocationText(facts.problem_location || '');
+    const locCityTz = cityTzFromLocationText(facts.problem_location || '');
+    // Explicit spoken delivery/pickup tz wins; then the problem city's
+    // own zone (Knoxville ET, Pensacola CT, Gary ET, Rapid City MT,
+    // Phoenix MST) over destination/origin market inference, which
+    // mislabels split-zone cities by their dominant state zone.
     usTz =
       facts.delivery_tz_iana ||
       (facts.tz_confirmed ? facts.pickup_tz_iana : '') ||
+      locCityTz?.iana ||
       facts.destination_market?.tz ||
       locTz?.iana ||
       facts.origin_market?.tz ||
@@ -185,6 +264,7 @@ export function createCallReport(params: {
     usLabel =
       facts.delivery_tz_label ||
       (facts.tz_confirmed ? facts.pickup_tz_label : '') ||
+      locCityTz?.label ||
       facts.destination_market?.tz_label ||
       locTz?.label ||
       facts.origin_market?.tz_label ||

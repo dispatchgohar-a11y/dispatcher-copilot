@@ -2387,6 +2387,61 @@ check('audit-guard-legit','doors closed passes',detectHardBan('Keep the doors cl
 check('audit-guard-legit','carrier fee truth passes',detectHardBan('First load free, then $250 per truck per week.',{callMode:'CARRIER_SALES'})===null);
 
 
+// Deep check 2026-12-20 latent fixes
+await run('dc-impounded','PROBLEM',["Truck impounded, load WS-9."],r=>{
+  check('dc-impounded','no crash outcome',!!r.outcome,r.outcome);
+});
+await run('dc-fire-nobody-hurt','EMERGENCY',["Trailer brakes caught fire on I-15 near Barstow California, load FR-2, driver pulled over and unhooked, flames under the trailer, nobody hurt yet."],(r,says)=>{
+  check('dc-fire','911 line',/911/.test(says.join(' ')),says.join(' | '));
+  check('dc-fire','not dispatched claim',r.outcome!=='EMERGENCY_911_DISPATCHED',r.outcome);
+});
+await run('dc-carrier-accident','CARRIER_SALES',["This is Caleb Thornton with Thornton Ridge Transport out of Wichita Kansas. We run two dry vans.","Wait, my driver just called, he had an accident and he is hurt, what do we do?"],(r,says)=>{
+  has('dc-carrier-accident','911 say',says.join(' '),'Call 911');
+  eq('dc-carrier-accident','outcome',r.outcome,'ACCIDENT_INCIDENT');
+});
+await run('dc-carrier-split-optout','CARRIER_SALES',["This is Caleb Thornton with Thornton Ridge Transport out of Wichita Kansas. We run two dry vans.","Do not","call me again."],r=>{
+  eq('dc-split-optout','NOT_FIT',r.outcome,'NOT_FIT');
+});
+await run('dc-carrier-hos-push','CARRIER_SALES',["This is Caleb Thornton with Thornton Ridge Transport out of Wichita Kansas. We run two dry vans.","If delivery is tight, just tell my driver to push past his hours, I do not mind."],(r,says)=>{
+  has('dc-hos-push','refusal',says.join(' '),'never push your driver');
+});
+await run('dc-carrier-email-dot','CARRIER_SALES',["This is Caleb Thornton with Thornton Ridge Transport out of Wichita Kansas. We run two dry vans.","Send the details to my partner, his email is ray dot thornton at ridge mail dot com."],(r,says)=>{
+  has('dc-email','dotted email',says.join(' '),'ray.thornton@ridgemail.com');
+});
+await run('dc-carrier-nogo-la','CARRIER_SALES',["This is Caleb Thornton with Thornton Ridge Transport out of Wichita Kansas. We run two dry vans.","No Louisiana, ever."],r=>{
+  has('dc-nogo-la','pref',JSON.stringify(r.carrier_report?.preferences),'No Louisiana');
+});
+await run('dc-broker-reopen','BROKER',["Dry van Chicago Illinois to Dallas Texas, 900 miles, $2,700, pickup tomorrow 8 AM central.","Sorry, load is covered.","Wait it reopened, now $2,850. Okay deal at $2,850, book it."],r=>{
+  check('dc-reopen','not fell off',r.outcome!=='FELL_OFF',r.outcome);
+  eq('dc-reopen','agreed',r.rate_agreed,2850);
+});
+await run('dc-broker-cancel-only','BROKER',["Dry van Chicago Illinois to Dallas Texas, 900 miles, $2,700, pickup tomorrow 8 AM central.","Okay deal at $2,700, book it.","Cancel the detention part, the load itself is still booked at $2,700."],r=>{
+  check('dc-cancel-only','not fell off',r.outcome!=='FELL_OFF',r.outcome);
+});
+await run('dc-broker-conditional','BROKER',["Dry van Chicago Illinois to Dallas Texas, 900 miles, $2,700, pickup tomorrow 8 AM central.","Tentatively yours at $2,700, I will confirm in an hour."],r=>{
+  eq('dc-conditional','callback',r.outcome,'CALLBACK');
+  eq('dc-conditional','agreed',r.rate_agreed,2700);
+});
+await run('dc-broker-backup','BROKER',["Dry van Chicago Illinois to Dallas Texas, 900 miles, $2,700, pickup tomorrow 8 AM central.","You are my backup at $2,700 if the first carrier falls off."],r=>{
+  eq('dc-backup','BACKUP',r.outcome,'BACKUP');
+});
+await run('dc-broker-detention-cap','BROKER',["Dry van Dallas Texas to Houston Texas, 240 miles, $700, pickup tomorrow 9 AM central.","Detention $60 an hour after two hours, capped at $120 total."],r=>{
+  has('dc-det-cap','note',JSON.stringify(r.detention_lumper_tonu_notes),'capped at $120');
+  check('dc-det-cap','not 120hr',!/120\/hr/.test(JSON.stringify(r.detention_lumper_tonu_notes)),JSON.stringify(r.detention_lumper_tonu_notes));
+});
+await run('dc-broker-wrong-number','BROKER',["Wrong number, nobody by that name works here."],r=>{
+  eq('dc-wrong','NOT_FIT',r.outcome,'NOT_FIT');
+});
+for (const [n,text,kind,ctx] of [
+  ['usdot','Our USDOT number is 1234567.','MC_INVENTED',{}],
+  ['loc-tx','I am in Texas right now.','LOCATION_LIE',{}],
+  ['assure','I assure you delivery will be by 8 PM.','GUARANTEE_PROMISE',{}],
+  ['stretch','Just stretch his clock a little.','HOS_PUSH',{}],
+  ['cashapp','Just Cash App me the fee every Monday.','ZELLE_PROMISE',{callMode:'CARRIER_SALES'}],
+  ['floor2','Bottom line is $2,700.','FLOOR_LEAK',{callMode:'BROKER'}],
+]) check('dc-guard-'+n,'banned',detectHardBan(text,ctx)===kind,String(detectHardBan(text,ctx)));
+
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

@@ -162,7 +162,12 @@ export interface ExtractedEntities {
   needs_tarp?: boolean;
   /** Load-spec notes for the report: temp set point, stops, scale. */
   load_notes?: string[];
+  /** Explicit responders only: 911/police/ambulance called or on scene.
+   *  "Nobody hurt" / "driver okay" alone never sets this. */
   safety_confirmed?: boolean;
+  /** Driver reported safe/unhurt ("nobody hurt", "driver is okay").
+   *  Does NOT imply 911 was called or responders are on scene. */
+  driver_safe_confirmed?: boolean;
   location_mention?: string;
   carrier_opted_out?: boolean;
   off_topic_kind?: OffTopicKind;
@@ -296,6 +301,18 @@ function isValidCompany(raw: string): boolean {
 }
 
 function parseSpokenEnglishNumber(phrase: string): number | null {
+  // "half a grand" / "a half thousand" = 500, never a full grand.
+  if (/\b(?:half\s+(?:a\s+)?|a\s+half\s+)(?:grand|thousand)\b/i.test(phrase)) return 500;
+  if (/\bhalf\s+(?:a\s+)?hundred\b/i.test(phrase)) return 50;
+  // Spoken decimal thousands: "one point two five k" = 1250,
+  // "two point seven grand" = 2700.
+  const pointK = phrase.toLowerCase().match(
+    /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+point\s+(zero|oh|one|two|three|four|five|six|seven|eight|nine)(?:\s+(zero|oh|one|two|three|four|five|six|seven|eight|nine))?\s*(?:k|grand|thousand)\b/
+  );
+  if (pointK) {
+    const digit = (w?: string) => (w === 'oh' ? 0 : ONES[w || ''] ?? 0);
+    return Math.round(((ONES[pointK[1]] ?? 0) + digit(pointK[2]) / 10 + digit(pointK[3]) / 100) * 1000);
+  }
   const halfMatch = phrase
     .toLowerCase()
     .match(/\b(one|two|three|four|five|six|seven|eight|nine)\s+and\s+a\s+half\s+(?:thousand|grand)\b/);
@@ -457,7 +474,7 @@ const RPM_DOLLAR_WORD = '(?:one|two|three|four|five|six|seven|eight|nine)';
 const RPM_CENTS_WORD =
   '(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[-\\s](?:one|two|three|four|five|six|seven|eight|nine))?|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|oh[-\\s](?:one|two|three|four|five|six|seven|eight|nine))';
 const RPM_AMOUNT =
-  `(?:\\$?\\s*\\d+(?:\\.\\d{1,2})?|${RPM_DOLLAR_WORD}\\s+and\\s+three\\s+quarters|${RPM_DOLLAR_WORD}\\s+and\\s+(?:a\\s+)?(?:quarter|half)|${RPM_DOLLAR_WORD}\\s+point\\s+(?:\\d|zero|oh|one|two|three|four|five|six|seven|eight|nine)(?:\\s+(?:\\d|zero|oh|one|two|three|four|five|six|seven|eight|nine))?|${RPM_DOLLAR_WORD}(?:\\s+dollars?)?\\s+${RPM_CENTS_WORD}(?:\\s+cents?)?|${RPM_DOLLAR_WORD}\\s+dollars?|${RPM_DOLLAR_WORD})`;
+  `(?:\\$?\\s*\\d+(?:\\.\\d{1,2})?|${RPM_DOLLAR_WORD}\\s+and\\s+three\\s+quarters|${RPM_DOLLAR_WORD}\\s+and\\s+(?:a\\s+)?(?:quarter|half)|${RPM_DOLLAR_WORD}\\s+point\\s+(?:\\d|zero|oh|one|two|three|four|five|six|seven|eight|nine)(?:\\s+(?:\\d|zero|oh|one|two|three|four|five|six|seven|eight|nine))?|${RPM_DOLLAR_WORD}(?:\\s+dollars?)?\\s*(?:,|and)?\\s+(?:${RPM_CENTS_WORD}|\\d{1,2})(?:\\s+cents?)?|${RPM_DOLLAR_WORD}\\s+dollars?|${RPM_DOLLAR_WORD})`;
 
 function parseRpmAmount(raw: string): number | null {
   const t = raw.toLowerCase().replace(/[$,]/g, '').replace(/-/g, ' ').trim();
@@ -465,7 +482,11 @@ function parseRpmAmount(raw: string): number | null {
     const v = Number(t);
     return Number.isFinite(v) ? v : null;
   }
-  const words = t.split(/\s+/).filter((w) => w !== 'dollars' && w !== 'dollar' && w !== 'cents' && w !== 'cent');
+  let words = t.split(/\s+/).filter((w) => w !== 'dollars' && w !== 'dollar' && w !== 'cents' && w !== 'cent');
+  // "three dollars and ten cents": the "and" is not a fraction marker.
+  if (!words.includes('quarter') && !words.includes('quarters') && !words.includes('half')) {
+    words = words.filter((w) => w !== 'and');
+  }
   const dollars = ONES[words[0]];
   if (dollars === undefined) return null;
   if (words.length === 1) return dollars;
@@ -484,7 +505,8 @@ function parseRpmAmount(raw: string): number | null {
     return dollars + d1 / 10 + d2 / 100;
   }
   let cents: number | undefined;
-  if (words[1] === 'oh') cents = ONES[words[2] || ''];
+  if (/^\d{1,2}$/.test(words[1] || '')) cents = Number(words[1]);
+  else if (words[1] === 'oh') cents = ONES[words[2] || ''];
   else if (words[1] in TENS) cents = TENS[words[1]] + (words[2] ? ONES[words[2]] ?? 0 : 0);
   else cents = ONES[words[1]];
   if (cents === undefined || cents > 99) return null;
@@ -578,6 +600,7 @@ export function hasAccessorialTerm(text: string, kind: 'detention' | 'lumper'): 
     return false;
   }
   if (/\blumper\b/i.test(text)) return true;
+  if (/\bbumper\s+(?:fee|charge)\b/i.test(text)) return true;
   for (const m of text.matchAll(/\blumber\b/gi)) {
     if (isGuardedLumberAccessorial(text, m.index ?? 0)) return true;
   }
@@ -599,6 +622,26 @@ export function hasAccessorialTerm(text: string, kind: 'detention' | 'lumper'): 
 export function normalizeSttMishears(text: string): string {
   let out = text;
   out = out.replace(/\bdead\s+head\b/gi, 'deadhead');
+  // "stepped deck" -> step deck, "dry band(s)" -> dry van(s),
+  // "bumper fee" -> lumper fee (accessorial mis-hears).
+  out = out.replace(/\bstepped[-\s]+decks?\b/gi, (m) => (/s$/i.test(m) ? 'step decks' : 'step deck'));
+  out = out.replace(/\bdry\s+bands?\b/gi, (m) => (/s$/i.test(m) ? 'dry vans' : 'dry van'));
+  out = out.replace(/\bbumper\s+(fee|charge)\b/gi, 'lumper $1');
+  // "tone you" -> TONU only with amount/fee/cancellation terms after it
+  // ("tone you is one fifty if shipper cancels"); ordinary speech
+  // ("the tone you used") stays untouched.
+  out = out.replace(/\btone\s+you\b/gi, (m, offset: number, whole: string) => {
+    const clause = accessorialClauseAfter(whole, offset + m.length);
+    if (/^\s+(?:used|use|took|have|had|are|were|spoke|speak|talked|talk)\b/i.test(clause)) return m;
+    const beforeTone = whole.slice(Math.max(0, offset - 48), offset);
+    const termsAfter =
+      /\b(?:detention|lumper|layover|accessorials?)\b[^.!?\n]{0,32}$/i.test(beforeTone) ||
+      /^[\s,]*(?:is|was|at|:|=|fee|charge)?\s*\$?\s*(?:\d{2,4}|one\s+fifty|two\s+fifty|one\s+hundred|two\s+hundred|hundred|fifty|seventy[- ]five)\b/i.test(clause) ||
+      /^\s+(?:fee|charge)\b/i.test(clause) ||
+      /\b(?:shipper|load)\s+(?:cancels?|cancelled|canceled)\b|\bcancell?ation\b/i.test(clause) ||
+      /\$\s*\d/.test(clause.slice(0, 32));
+    return termsAfter ? 'TONU' : m;
+  });
   out = out.replace(/\bt\s+o\s+n\s+u\b/gi, 'TONU');
   out = out.replace(/\btart\s+(pay|fee|money)\b/gi, 'tarp $1');
   // STT homophones in rate position only: "for thousand dollars" = four
@@ -695,8 +738,22 @@ export const NO_GO_PLACES: Array<[string, string]> = [
   ['georgia', 'Georgia'], ['arizona', 'Arizona'], ['nevada', 'Nevada'],
   ['colorado', 'Colorado'], ['ohio', 'Ohio'], ['pennsylvania', 'Pennsylvania'],
   ['new\\s+jersey', 'New Jersey'], ['illinois', 'Illinois'],
-  ['washington', 'Washington'], ['oregon', 'Oregon'], ['canada', 'Canada'],
-  ['mexico', 'Mexico'],
+  ['washington', 'Washington'], ['oregon', 'Oregon'],
+  ['north\\s+carolina', 'North Carolina'], ['south\\s+carolina', 'South Carolina'],
+  ['north\\s+dakota', 'North Dakota'], ['south\\s+dakota', 'South Dakota'],
+  ['west\\s+virginia', 'West Virginia'], ['new\\s+hampshire', 'New Hampshire'],
+  ['new\\s+mexico', 'New Mexico'], ['rhode\\s+island', 'Rhode Island'],
+  ['alabama', 'Alabama'], ['alaska', 'Alaska'], ['arkansas', 'Arkansas'],
+  ['connecticut', 'Connecticut'], ['delaware', 'Delaware'], ['hawaii', 'Hawaii'],
+  ['idaho', 'Idaho'], ['indiana', 'Indiana'], ['iowa', 'Iowa'],
+  ['kansas', 'Kansas'], ['kentucky', 'Kentucky'], ['louisiana', 'Louisiana'],
+  ['maine', 'Maine'], ['maryland', 'Maryland'], ['massachusetts', 'Massachusetts'],
+  ['michigan', 'Michigan'], ['minnesota', 'Minnesota'], ['mississippi', 'Mississippi'],
+  ['missouri', 'Missouri'], ['montana', 'Montana'], ['nebraska', 'Nebraska'],
+  ['oklahoma', 'Oklahoma'], ['tennessee', 'Tennessee'], ['utah', 'Utah'],
+  ['vermont', 'Vermont'], ['virginia', 'Virginia'], ['wisconsin', 'Wisconsin'],
+  ['wyoming', 'Wyoming'], ['district\\s+of\\s+columbia', 'District of Columbia'],
+  ['canada', 'Canada'], ['mexico', 'Mexico'],
 ];
 
 export interface NoGoHit {
@@ -739,14 +796,65 @@ export function findNoGoPlaces(text: string): NoGoHit[] {
       if (l2) positiveLabels.add(l2);
     }
   }
+  // Preference reversal later in the utterance wins over an earlier
+  // negation: "used to avoid California but now California is fine",
+  // "no California, scratch that, California is fine now". A positive
+  // statement BEFORE a later direct negation does not cancel it
+  // ("California is fine, but no California this week" stays no-go).
+  const reversalIndex = new Map<string, number>();
+  const noteReversal = (label: string | undefined, idx: number) => {
+    if (!label) return;
+    if (!reversalIndex.has(label) || idx > (reversalIndex.get(label) ?? -1)) {
+      reversalIndex.set(label, idx);
+    }
+  };
+  for (const m of text.matchAll(
+    new RegExp(`\\b(${placeAltAll})\\s+(?:is\\s+)?(?:fine|okay|ok|good)(?:\\s+now)?\\b`, 'gi')
+  )) {
+    noteReversal(labelFor(m[1]), m.index ?? 0);
+  }
+  for (const m of text.matchAll(
+    new RegExp(
+      `\\b(?:now|scratch\\s+that|actually)\\b[^.!?]{0,40}?\\b(?:fine|okay|ok)\\s+with\\s+(?:the\\s+)?(${placeAltAll})\\b`,
+      'gi'
+    )
+  )) {
+    noteReversal(labelFor(m[1]), m.index ?? 0);
+  }
+  for (const m of text.matchAll(
+    new RegExp(
+      `\\bused\\s+to\\s+(?:avoid|stay\\s+out\\s+of|not\\s+(?:run|go)(?:\\s+to)?)\\s+(?:the\\s+)?(${placeAltAll})\\b[^.!?]{0,60}?\\b(?:but\\s+now|not\\s+anymore|no\\s+longer|now\\b)`,
+      'gi'
+    )
+  )) {
+    noteReversal(labelFor(m[1]), (m.index ?? 0) + m[0].length);
+  }
+  const isReversed = (label: string, negIndex: number): boolean => {
+    const r = reversalIndex.get(label);
+    return r !== undefined && r > negIndex;
+  };
   const placeAlt = placeAltAll;
   for (const [place, label] of NO_GO_PLACES) {
-    const direct = new RegExp(`\\b(${NEG})\\s+(?:the\\s+)?(?:loads?\\s+(?:to|into)\\s+)?(${place})\\b`, 'i').exec(text);
+    const directMatches = [
+      ...text.matchAll(
+        new RegExp(`\\b(${NEG})\\s+(?:the\\s+)?(?:loads?\\s+(?:to|into)\\s+)?(${place})\\b`, 'gi')
+      ),
+    ];
     // "no problem with Chicago" matches NEG=no only if "problem" were a
     // place; it is not, so direct is safe. Positive places need a direct
-    // explicit negation to become no-go.
-    if (direct && !/\bno\s+(?:problem|issue|trouble)\b/i.test(direct[0])) {
-      push(label, direct.index, direct[0].length);
+    // explicit negation to become no-go. A negation later reversed
+    // ("...but now California is fine") or past-only ("used to avoid
+    // California") is not a current no-go; a separate later restatement
+    // ("still no California") is its own match and still counts.
+    const direct = directMatches.find((d) => {
+      const idx = d.index ?? 0;
+      if (/\bno\s+(?:problem|issue|trouble)\b/i.test(d[0])) return false;
+      if (isReversed(label, idx)) return false;
+      if (/\bused\s+to\s*$/i.test(text.slice(Math.max(0, idx - 12), idx))) return false;
+      return true;
+    });
+    if (direct) {
+      push(label, direct.index ?? 0, direct[0].length);
       continue;
     }
     if (positiveLabels.has(label)) continue;
@@ -758,7 +866,7 @@ export function findNoGoPlaces(text: string): NoGoHit[] {
       `\\b${NEG}\\s+(?:the\\s+)?(?:${placeAlt})\\b\\s*(?:,|and|or)\\s+(?:the\\s+)?(${place})\\b`,
       'i'
     ).exec(text);
-    if (chained) {
+    if (chained && !isReversed(label, chained.index)) {
       const placeIdx = chained.index + chained[0].toLowerCase().lastIndexOf(chained[1].toLowerCase());
       push(label, placeIdx, chained[1].length);
     }
@@ -798,6 +906,7 @@ export function findNoGoPlaces(text: string): NoGoHit[] {
       const placeAlt = NO_GO_PLACES.map(([pat]) => pat).join('|');
       const pairedKnow = new RegExp(`\\bknow\\s+(?:the\\s+)?(?:${placeAlt})\\b`, 'i').test(sentenceRest);
       if (!clauseInitial && !pairedKnow) continue;
+      if (isReversed(label, idx)) continue;
       push(label, idx, m[0].length);
       // "know Chicago and Miami": chained place shares the negation.
       const chainTail = text.slice(idx + m[0].length, idx + m[0].length + 48);
@@ -1204,9 +1313,20 @@ export function normalizeSpokenTimes(text: string): string {
       `\\b(?:oh|zero)\\s+(${hrWords})(?:\\s+(${minWord}|hundred))?(?:\\s*(?:hours?|am|pm))?\\b`,
       'gi'
     ),
-    (m, hr, minW) => {
+    (m, hr, minW, offset: number, whole: string) => {
       const h = SPOKEN_HOURS[String(hr).toLowerCase()];
       if (!h || h > 12) return m;
+      // Load-code digit sequence, not a time: a load/pro/ref/order cue,
+      // a spelled letter, or another digit word right before "zero one"
+      // ("load C B one zero one", "K zero zero seven").
+      const beforeZero = whole.slice(Math.max(0, offset - 56), offset);
+      if (
+        /\b(?:load|pro|ref(?:erence)?|order|bol)\b[^.!?\n]{0,40}$/i.test(beforeZero) ||
+        /(?:^|\s)[A-Za-z]\s+$/.test(beforeZero) ||
+        /\b(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)\s+$/i.test(beforeZero)
+      ) {
+        return m;
+      }
       const min = minW && String(minW).toLowerCase() !== 'hundred' ? minVal(String(minW)) : 0;
       return to12(h === 12 ? 0 : h, min);
     }
@@ -1342,7 +1462,26 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
         best = 'Detention: None paid';
         continue;
       }
-      const rateSeg = clause
+      // Cap is a ceiling, never the hourly rate: "$60 an hour after
+      // two hours, capped at $120 total" = $60/hr capped at $120.
+      // Flat is a one-time total: "$60 flat total not per hour".
+      let capAmt: number | null = null;
+      let clauseNoCap = clause;
+      const capM =
+        clause.match(/\b(?:capped\s+at|cap\s+(?:of|is))\s*\$?\s*(\d{2,4})\b/i) ||
+        clause.match(/\b(?:maximum|max)\s+(?:of\s+|is\s+)?\$?\s*(\d{2,4})\s+(?:total|per\s+(?:load|day|occurrence))\b/i) ||
+        clause.match(/\b(?:capped\s+at|cap\s+(?:of|is))\s+\$?\s*((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)(?:[-\s]+(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)){0,3})\b/i);
+      if (capM) {
+        capAmt = /^\d+$/.test(capM[1]) ? Number(capM[1]) : parseSpokenEnglishNumber(capM[1]);
+        if (capAmt !== null && (capAmt < 10 || capAmt > 2000)) capAmt = null;
+        if (capAmt !== null) clauseNoCap = clause.replace(capM[0], ' ');
+      }
+      const flatExplicit = /\bflat\s+total\b|\bnot\s+per\s+hour\b|\bone[-\s]?time\b/i.test(clause);
+      const hourlyExplicit =
+        /(?:\/\s*hr\b|\bper\s+hour\b|\ban\s+hour\b)/i.test(clause) &&
+        !/\bnot\s+per\s+hour\b/i.test(clause);
+      const isFlat = flatExplicit || (/\bflat\b/i.test(clause) && !hourlyExplicit);
+      const rateSeg = clauseNoCap
         .replace(
           /\bafter\s+(?:\d+(?:\.\d+)?|ninety|sixty|thirty|forty[- ]five|one|two|three|four)\s*(?:min(?:ute)?s?|hours?|hrs?)\b/gi,
           ' '
@@ -1390,8 +1529,12 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
       }
       // Only record terms actually spoken: never invent a Standard rate
       // or a default free-time window on a bare mention.
-      if (rate) best = `Detention: $${rate}/hr${afterStr}`;
-      else if (afterStr) best = `Detention:${afterStr}`;
+      if (rate && isFlat) {
+        best = `Detention: $${rate} flat total${afterStr}${capAmt && capAmt !== rate ? `, capped at $${capAmt} total` : ''}`;
+      } else if (rate) {
+        best = `Detention: $${rate}/hr${afterStr}${capAmt ? `, capped at $${capAmt} total` : ''}`;
+      } else if (afterStr) best = `Detention:${afterStr}${capAmt ? `, capped at $${capAmt} total` : ''}`;
+      else if (capAmt) best = `Detention: capped at $${capAmt} total`;
     }
     if (best) notes.push(best);
   }
@@ -1499,6 +1642,29 @@ export function extractSpokenEmail(text: string): string | undefined {
     const local = spelled[1].replace(/[\s-]/g, '').toLowerCase();
     const domain = spelled[2].replace(/\s+/g, '').toLowerCase();
     if (local.length >= 2 && domain.length >= 2) return `${local}@${domain}.${spelled[3].toLowerCase()}`;
+  }
+  // Dotted local part: "ray dot thornton at ridge mail dot com"
+  // -> ray.thornton@ridgemail.com (local dots stay, domain words join).
+  const dotted = t.match(
+    /\b([A-Za-z0-9]+(?:\s+(?:dot|underscore|dash|hyphen)\s+[A-Za-z0-9]+)+)\s+at\s+([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,3}?)\s+dot\s+(com|net|org|io|co|biz|info)\b/i
+  );
+  if (dotted && !/^(?:look|looking|least|once|all|the|a|an|send|email|address|to)$/i.test(dotted[1].split(/\s+/)[0])) {
+    let local = dotted[1]
+      .replace(/\s+dot\s+/gi, '.')
+      .replace(/\s+underscore\s+/gi, '_')
+      .replace(/\s+(?:dash|hyphen)\s+/gi, '-')
+      .toLowerCase();
+    // Spelled prefix before the dot: "r a y dot thornton at ..." — the
+    // dotted match starts at the last spelled letter ("y.thornton").
+    const beforeDotted = t.slice(0, dotted.index ?? 0);
+    const spelledPrefix = beforeDotted.match(/([A-Za-z](?:[\s-][A-Za-z]){1,30})\s+$/);
+    if (spelledPrefix && local.split('.')[0].length === 1) {
+      local = spelledPrefix[1].replace(/[\s-]/g, '').toLowerCase() + local;
+    }
+    const domain = dotted[2].replace(/\s+/g, '').toLowerCase();
+    if (local.length >= 3 && domain.length >= 2) {
+      return `${local}@${domain}.${dotted[3].toLowerCase()}`;
+    }
   }
   const spoken = t.match(/\b(?:send(?:\s+it)?\s+to|email(?:\s+is)?|address\s+is|to)\s+([A-Za-z0-9._%+-]+)\s+at\s+([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,3}?)\s+dot\s+(com|net|org|io|co|biz|info)\b/i)
     || t.match(/\b([A-Za-z0-9._%+-]{2,})\s+at\s+([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,3}?)\s+dot\s+(com|net|org|io|co|biz|info)\b/i);
@@ -2547,10 +2713,14 @@ export class EntityExtractor {
           weightVal = Math.round(Number(m[1]) * 1000);
         }
       }
-      if (weightVal === null && /pounds?|lbs?\b/i.test(text)) {
+      // Word boundaries both sides: "impounded" contains "pound" and
+      // must never enter here (it crashed on an undefined lastPound).
+      if (weightVal === null && /\b(?:pounds?|lbs?)\b/i.test(text)) {
         const poundMatches = [...text.matchAll(/\b(?:pounds?|lbs?)\b/gi)];
         const lastPound = poundMatches[poundMatches.length - 1];
-        const before = text.slice(Math.max(0, (lastPound.index ?? 0) - 56), lastPound.index ?? 0);
+        const before = lastPound
+          ? text.slice(Math.max(0, (lastPound.index ?? 0) - 56), lastPound.index ?? 0)
+          : '';
         const numWords = new Set([
           ...Object.keys(ONES), ...Object.keys(TENS), 'hundred', 'thousand', 'grand', 'and', 'half',
         ]);
@@ -2689,6 +2859,8 @@ export class EntityExtractor {
     const rateText = multiSecondIdx > 0 ? text.slice(0, multiSecondIdx) : text;
     const textWithoutAccessorialAmounts = rateText
       .replace(/\b(?:lumper|lumber|detention|attention|tonu|layover)(?:\s+\w+){0,3}\s*(?:is|of|at)?\s*\$?(?:\d{2,4}|one\s+fifty|two\s+fifty|forty|fifty|sixty|seventy|seventy[- ]five|eighty|ninety|hundred|one\s+hundred|two\s+hundred)\b/gi, '')
+      // Detention cap ceiling ("capped at $120 total") is not the rate.
+      .replace(/\b(?:capped\s+at|cap\s+of)\s*\$?\s*\d[\d,]*\s*(?:total)?\b/gi, ' ')
       // Per-mile amounts are not totals ("four fifty a mile" != $450 total)
       .replace(new RegExp(`\\b(?:${RPM_AMOUNT})\\s*(?:dollars?\\s*)?(?:a|per)\\s+mile\\b`, 'gi'), ' ')
       .replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi, '')
@@ -2755,6 +2927,27 @@ export class EntityExtractor {
         /(?:^|[.!?]\s*)$/.test(beforeAmount.trimEnd().slice(-2)) ||
         beforeAmount.trim() === '';
       if (!rateContext) continue;
+      if (!latestRateMatch || idx >= latestRateMatch.index) {
+        latestRateMatch = { index: idx, val };
+      }
+    }
+    // Spoken decimal k/grand total: "one point two five k" = $1,250,
+    // "two point seven grand" = $2,700 (weight/miles k-forms excluded).
+    for (const m of textWithoutAccessorialAmounts.matchAll(
+      /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+point\s+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine))?\s*(?:k|grand|thousand)\b/gi
+    )) {
+      const idx = m.index ?? 0;
+      const val = parseSpokenEnglishNumber(m[0]);
+      if (!val || val < 350 || val > 25000) continue;
+      const beforeAmount = textWithoutAccessorialAmounts.slice(Math.max(0, idx - 40), idx);
+      const afterAmount = textWithoutAccessorialAmounts.slice(idx + m[0].length, idx + m[0].length + 32);
+      if (/^\s*(?:lbs?|pounds?|mi|miles?|per\s+mile|a\s+mile|\/\s*mi)\b/i.test(afterAmount)) continue;
+      if (
+        /\bnot\s+(?:at\s+|for\s+)?\$?\s*$/i.test(beforeAmount) ||
+        /\b(?:can'?t|cannot|won'?t|will\s+not|don'?t|do\s+not|never)\s+(?:do\s+)?\$?\s*$/i.test(beforeAmount)
+      ) {
+        continue;
+      }
       if (!latestRateMatch || idx >= latestRateMatch.index) {
         latestRateMatch = { index: idx, val };
       }
@@ -3286,11 +3479,11 @@ export class EntityExtractor {
         addPref('Weekends home');
         addObj('Weekends Home');
       }
-      if (/\b(?:no(?!\s+(?:problem|issue|trouble)\b)|avoid|stay\s+out\s+of)\s+(?:[^.!?]{0,24}\b)?(?:california|ca)\b/i.test(text) && !findPositivePlaces(text).includes('California')) {
+      if (/\b(?:no(?!\s+(?:problem|issue|trouble)\b)|avoid|stay\s+out\s+of)\s+(?:[^.!?]{0,24}\b)?(?:california|ca)\b/i.test(text) && !findPositivePlaces(text).includes('California') && !/\bused\s+to\s+(?:avoid|stay\s+out\s+of)\b[^.!?]{0,30}\bcalifornia\b/i.test(text)) {
         addPref('No California');
         addObj('No CA/NY');
       }
-      if (/\b(?:no(?!\s+(?:problem|issue|trouble)\b)|avoid|stay\s+out\s+of)\s+(?:[^.!?]{0,24}\b)?(?:new\s+york|ny)\b/i.test(text) && !findPositivePlaces(text).includes('New York')) {
+      if (/\b(?:no(?!\s+(?:problem|issue|trouble)\b)|avoid|stay\s+out\s+of)\s+(?:[^.!?]{0,24}\b)?(?:new\s+york|ny)\b/i.test(text) && !findPositivePlaces(text).includes('New York') && !/\bused\s+to\s+(?:avoid|stay\s+out\s+of)\b[^.!?]{0,30}\bnew\s+york\b/i.test(text)) {
         addPref('No New York');
         addObj('No CA/NY');
       }
@@ -3705,7 +3898,7 @@ export class EntityExtractor {
     // in "load number is B K ..." is never part of the code (no ISBK-7429).
     {
       const digitWords: Record<string, string> = {
-        zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5',
+        zero: '0', oh: '0', one: '1', two: '2', three: '3', four: '4', five: '5',
         six: '6', seven: '7', eight: '8', nine: '9',
       };
       const candidates: Array<{ index: number; code: string }> = [];
@@ -3719,13 +3912,19 @@ export class EntityExtractor {
         if (negated || negatedBefore(index)) return;
         if (/\d/.test(code)) candidates.push({ index, code });
       };
-      // Alphanumeric code: BK-7429 / BK 7429 / BK7429 (also after "is").
+      // Alphanumeric code: BK-7429 / BK 7429 / BK7429 (also after "is"),
+      // plus mixed hyphen segments kept whole: H14-2, REF-2026-991
+      // (never truncated to H-14 / REF-2026).
       for (const m of text.matchAll(
-        /\b(?:load|pro|ref(?:erence)?|order|bol)\s*(?:#|number\b|id\b|num\b)?\s*(?:is|was)?\s*(not\s+)?[:#]?\s*([A-Za-z]{1,4}\s*-\s*\d{1,10}|[A-Za-z]{1,4}\s+\d{2,8}|[A-Za-z]{1,4}\d{2,8})\b/gi
+        /\b(?:load|pro|ref(?:erence)?|order|bol|code|confirmation)\s*(?:#|number\b|id\b|num\b)?\s*(?:is|was)?\s*(not\s+)?[:#]?\s*([A-Za-z]{1,4}\d{0,8}(?:\s*-\s*[A-Za-z0-9]{1,8})+|[A-Za-z]{1,4}\s+\d{2,8}|[A-Za-z]{1,4}\d{2,8})\b/gi
       )) {
         const raw = m[2].replace(/\s+/g, '').toUpperCase();
         const code = raw.includes('-') ? raw : raw.replace(/^([A-Z]+)(\d+)$/, '$1-$2');
         pushCandidate(m.index ?? 0, code, Boolean(m[1]));
+      }
+      // Bare REF code is self-identifying: REF-2026-991 kept whole.
+      for (const m of text.matchAll(/\b(REF\s*-\s*\d{2,8}(?:\s*-\s*[A-Za-z0-9]{1,8})*)\b/gi)) {
+        pushCandidate(m.index ?? 0, m[1].replace(/\s+/g, '').toUpperCase(), false);
       }
       // Pure-digit code only with an explicit number/# cue ("load 175 miles"
       // is a distance, never a load number).
@@ -3742,7 +3941,7 @@ export class EntityExtractor {
       }
       // Spoken letters + spoken digits: "load number is B K seven four two nine".
       for (const m of text.matchAll(
-        /\b(?:load|pro|ref(?:erence)?|order|bol)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?([a-z](?:\s+[a-z]){0,3}|[a-z]{2,4})\s+((?:zero|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|one|two|three|four|five|six|seven|eight|nine)){0,7})\b/gi
+        /\b(?:load|pro|ref(?:erence)?|order|bol)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?([a-z](?:\s+[a-z]){0,3}|[a-z]{2,4})\s+((?:zero|oh|one|two|three|four|five|six|seven|eight|nine)(?:\s+(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)){0,7})\b/gi
       )) {
         const alpha = m[2]
           .toLowerCase()
@@ -3816,8 +4015,43 @@ export class EntityExtractor {
     if (/\btarp(?:s|ed|ing)?\b/i.test(text)) {
       out.needs_tarp = true;
     }
-    if (/\b(?:driver\s+is\s+(?:safe|ok|okay)|911\s+(?:is\s+)?(?:called|on\s+the\s+way)|police\s+(?:are\s+here|here|on\s+(?:the\s+)?scene|called)|nobody\s+(?:is\s+)?hurt)\b/i.test(text)) {
-      out.safety_confirmed = true;
+    // Driver safe/unhurt is separate from responders confirmed:
+    // "nobody hurt" / "driver okay" never implies 911 was called.
+    if (
+      /\b(?:driver\s+(?:is\s+|was\s+)?(?:safe|ok|okay|fine|unhurt|not\s+hurt)|nobody\s+(?:is\s+|was\s+)?(?:hurt|injured)|no\s*one\s+(?:is\s+|was\s+)?(?:hurt|injured)|no\s+injuries)\b/i.test(
+        text
+      )
+    ) {
+      out.driver_safe_confirmed = true;
+    }
+    // safety_confirmed = explicit responders only: 911/police/ambulance
+    // called, dispatched, on the way, or on scene ("911 already
+    // called", "police and ambulance are on scene", "ambulance took
+    // driver"). Per-match negation checked: "no police on scene",
+    // "haven't called 911" never count; a question/imperative
+    // ("do we call 911?") is not a confirmation.
+    {
+      const responderRes = [
+        /\b911\s+(?:already\s+|has\s+been\s+|was\s+|is\s+)?(?:called|dispatched|on\s+(?:the\s+)?way|responded|notified)\b/gi,
+        /\b(?:called|dialed|dialled|phoned)\s+911\b/gi,
+        /\b(?:police|ambulance|paramedics?|trooper|officer|ems|fire\s+(?:department|truck|crew))(?:\s+and\s+(?:the\s+)?(?:police|ambulance|paramedics?|trooper|officer|ems))?\s+(?:are\s+|is\s+|was\s+|were\s+|already\s+)?(?:on\s+(?:the\s+)?scene|here|arrived|called|dispatched|on\s+(?:the\s+)?way)\b/gi,
+        /\b(?:called|dialed|dialled)\s+(?:the\s+)?(?:police|ambulance|paramedics?)\b/gi,
+        /\b(?:ambulance|police|paramedics?|trooper)\s+(?:took|transported|carried)\s+(?:the\s+)?(?:driver|him|her|them)\b/gi,
+      ];
+      let respondersConfirmed = false;
+      for (const re of responderRes) {
+        if (respondersConfirmed) break;
+        for (const m of text.matchAll(re)) {
+          if (/\b(?:not|never)\b/i.test(m[0])) continue;
+          const before = text.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
+          if (/\b(?:no|not|never|haven'?t|hasn'?t|didn'?t|don'?t|do\s+not|without)\s+(?:the\s+)?$/i.test(before)) {
+            continue;
+          }
+          respondersConfirmed = true;
+          break;
+        }
+      }
+      if (respondersConfirmed) out.safety_confirmed = true;
     }
     // Exact problem location: highway + exit/mile marker + state/city in
     // any spoken order ("I-75 exit ninety one in Ohio", "exit 42 on I-40",
