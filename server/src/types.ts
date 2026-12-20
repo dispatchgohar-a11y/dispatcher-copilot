@@ -568,6 +568,7 @@ export interface CallReport {
   rate_agreed: number | null;
   rate_per_mile: number | null;
   equipment: EquipmentKey;
+  equipment_label?: string;
   pickup_datetime_us: string;
   pickup_datetime_pkt: string;
   delivery_datetime_us: string;

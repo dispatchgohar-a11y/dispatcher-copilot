@@ -100,7 +100,7 @@ export function buildReadableText(r: CallReport): string {
     `Broker Name:     ${r.broker_name || '(blank)'}`,
     `Broker Company:  ${r.broker_company || '(blank)'}`,
     `Lane:            ${r.origin} -> ${r.destination}`,
-    `Equipment:       ${(r.equipment || 'Not specified').replace(/_/g, ' ').toUpperCase()}`,
+    `Equipment:       ${((r as any).equipment_label || (r.equipment || 'Not specified').replace(/_/g, ' ')).toUpperCase()}`,
     `Loaded Miles:    ${r.loaded_miles ?? 'N/A'}`,
     `Deadhead Miles:  ${r.deadhead_miles ?? 'N/A'}`,
     `Initial Offer:   ${r.rate_offered_initial !== null ? `$${r.rate_offered_initial.toLocaleString()}` : 'N/A'}`,

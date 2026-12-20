@@ -278,7 +278,7 @@ function isValidCompany(raw: string): boolean {
   // Equipment words inside a real company name are fine ("Ortiz Reefer
   // Transport", "Dry Van Express"); without a company suffix they are an
   // equipment mention, not a company.
-  const hasCoSuffix = /\b(?:logistics|freight|transport(?:ation)?|trucking|hauling|haul|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services)\b/i.test(clean);
+  const hasCoSuffix = /\b(?:cold\s+chain|logistics|freight|transport(?:ation)?|trucking|hauling|haul|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services)\b/i.test(clean);
   // Equipment/commodity-named carrier with no suffix: "Pruitt Hotshot
   // and Flatbed" (Test 31), "Brenner Grain and Reefer" (Test 32) are
   // companies; a counted fleet phrase ("three flatbeds") or a loads
@@ -290,6 +290,8 @@ function isValidCompany(raw: string): boolean {
   if (/\b(?:load|referral|miles|pounds|picking up)\b/i.test(clean)) return false;
   // Temperature instructions are never a company ("minus ten degrees").
   if (/\b(?:minus|plus|degrees?|fahrenheit|celsius|temperature)\b/i.test(clean)) return false;
+  if (/\b(?:minutes?|mins?|hours?|hrs?|eta)\b/i.test(clean)) return false;
+  if (words.every((w) => /^(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|and|half)$/.test(w))) return false;
   return true;
 }
 
@@ -597,6 +599,8 @@ export function hasAccessorialTerm(text: string, kind: 'detention' | 'lumper'): 
 export function normalizeSttMishears(text: string): string {
   let out = text;
   out = out.replace(/\bdead\s+head\b/gi, 'deadhead');
+  out = out.replace(/\bt\s+o\s+n\s+u\b/gi, 'TONU');
+  out = out.replace(/\btart\s+(pay|fee|money)\b/gi, 'tarp $1');
   // STT homophones in rate position only: "for thousand dollars" = four
   // thousand, "ate hundred" = eight hundred. Plain "for" elsewhere stays.
   out = out.replace(/\bfor\s+(thousand|hundred)\b(?=\s*(?:dollars?|bucks|all[- ]in|final|flat)?\b)/gi, 'four $1');
@@ -1828,7 +1832,7 @@ export class EntityExtractor {
 
     // 2. Broker Name & Company (handles full intros, "Jake here with X", "Karen, Apex Transport.", and keyword companies)
     const CO_SUFFIX_PATTERN =
-      '(?:logistics|freight|transport(?:ation)?|trucking|hauling|heavy\s+haul|haul|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|tql|coyote|robinson|ch robinson|landstar|echo|schneider|jb hunt|xpo|rxo|uber freight|nolan|ntg|arrive)';
+      '(?:cold\s+chain|logistics|freight|transport(?:ation)?|trucking|hauling|heavy\s+haul|haul|brokerage|solutions|express|carriers?|lines|shipping|group|partners|supply|services|tql|coyote|robinson|ch robinson|landstar|echo|schneider|jb hunt|xpo|rxo|uber freight|nolan|ntg|arrive)';
     const CO_WORD = "(?:Co\\.|Inc\\.|Ltd\\.|[A-Za-z0-9&'-]+)";
     // Full-name capture + merge: "Carla Mendez with ..." must keep BOTH names.
     // A later surname-only capture ("Mendez with <company>") upgrades/merges
@@ -1846,7 +1850,7 @@ export class EntityExtractor {
       'make', 'making', 'put', 'leave', 'leaving', 'minus', 'plus', 'degree', 'degrees',
       'send','sending','call','calling','think','thinking','details','detail','tonight','tomorrow','actually','wait','sorry','plain','simple','hear','listen',
       // Imperative adjective phrases are never a name: "Be honest with me" (Test 31).
-      'be','honest','straight','careful','serious','patient','quiet','calm','me','us','him','her','them','you','my','your','deal','booked','agreed','confirmed','final','fifteen','hundred','thousand','dollars',
+      'eta','be','honest','straight','careful','serious','patient','quiet','calm','me','us','him','her','them','you','my','your','deal','booked','agreed','confirmed','final','fifteen','hundred','thousand','dollars',
     ]);
     const titleName = (raw: string): string | null => {
       const words = raw.trim().replace(/,/g, ' ').split(/\s+/).filter(Boolean);
@@ -1972,7 +1976,7 @@ export class EntityExtractor {
       mergeName(`${fullNameIntro[1]} ${fullNameIntro[2]}${fullNameIntro[3] || ''}`);
     }
     const selfIntro = text.match(
-      /\b(?:this is|my name is|my name'?s|name'?s|name is|i'?m|i am)\s+([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)(?:\s+(?:(?:over\s+here|here|over|calling|speaking)\s+)?(?:with|from|at)\s+([A-Za-z0-9&'\s-]{2,48}?))?(?=\s+(?:out\s+of|based\s+in|i\s+run|i\s+own|over|here|again|calling|speaking)\b|[,.!?]|$)/i
+      /\b(?:this is|my name is|my name'?s|name'?s|name is|i'?m|i am)\s+([A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?(?:\s+[A-Z][a-z]{1,15}(?:[-'][A-Z]?[a-z]{1,15})?)?)(?:\s+(?:(?:over\s+here|here|over|calling|speaking)\s+)?(?:with|from|at)\s+([A-Za-z0-9&'\s-]{2,48}?))?(?=\s+(?:out\s+of|based\s+in|i\s+run|i\s+own|over|here|again|calling|speaking)\b|[,.!?]|$)/i
     );
     if (selfIntro) {
       const selfCompatible = nameCompatible(selfIntro[1].trim());
@@ -2647,6 +2651,13 @@ export class EntityExtractor {
       if (/\b(?:must|needs?\s+to|has\s+to|have\s+to)\s+scale\b|\bscale\s+before\s+leaving\b/i.test(text)) {
         notes.push('Scale: driver must scale before leaving');
       }
+      if (/\btarp\s+(?:is\s+)?required\b|\brequires?\s+(?:a\s+)?tarp\b/i.test(text)) notes.push('Tarp: required');
+      const tarpPayM = text.match(/\btarp\s+(?:pay|fee|money)\b[^.!?\n]{0,24}?\b(\d{2,4}|one\s+hundred|hundred|fifty|seventy[- ]five|one\s+fifty|two\s+fifty)\b/i);
+      if (tarpPayM) { const v = /^\d+$/.test(tarpPayM[1]) ? Number(tarpPayM[1]) : parseSpokenEnglishNumber(tarpPayM[1]); if (v) notes.push(`Tarp pay: $${v} flat`); }
+      const heightM = text.match(/\b(?:machine|load|cargo|freight|it)\s+is\s+(\d{1,2}|eight|nine|ten|eleven|twelve|thirteen|fourteen)\s*(?:feet|foot|ft)\s+tall\b/i);
+      if (heightM) { const v = /^\d+$/.test(heightM[1]) ? Number(heightM[1]) : ONES[heightM[1].toLowerCase()]; if (v) notes.push(`Height: ${v} feet tall`); }
+      const callShipM = text.match(/\bcall\s+(?:the\s+)?shipper\s+(one|two|thirty|sixty|\d+)\s+(hours?|minutes?)\s+before\s+arrival\b/i);
+      if (callShipM) notes.push(`Call shipper ${callShipM[1].toLowerCase()} ${callShipM[2].toLowerCase()} before arrival`);
       if (notes.length) out.load_notes = notes;
     }
 
@@ -3670,7 +3681,7 @@ export class EntityExtractor {
       out.paperwork_topic = 'FACTORING_NOA';
     } else if (/\b(quick\s*pay\s+(?:fee|percent|discount|vs|at)|fuel\s+advance\s+fee)\b/i.test(text)) {
       out.paperwork_topic = 'QUICK_PAY_COMPARE';
-    } else if (/\b((?:\d{2,3}|forty\s+five|thirty|sixty|ninety)\s+days?\s+(?:past\s+due|unpaid|over|late)|non[- ]?payment|(?:broker|customer|they)\s+(?:still\s+)?(?:hasn'?t|have\s+not|did\s+not|didn'?t)\s+pa(?:y|id)|bond\s+claim|surety\s+bond|demand\s+letter)\b/i.test(text)) {
+    } else if (/\b((?:\d{2,3}|forty\s+five|thirty|sixty|ninety)\s+days?\s+(?:past\s+due|unpaid|over|late)|non[- ]?payment|(?:broker|customer|they)\s+(?:still\s+)?(?:hasn'?t|have\s+not|did\s+not|didn'?t)\s+pa(?:y|id)(?:\s+(?:the\s+)?(?:invoice|us|me|carrier))?|bond\s+claim|surety\s+bond|demand\s+letter)\b/i.test(text) && !/\bwill\s+not\s+pay\s+a\s+penny\s+more\b/i.test(text)) {
       out.paperwork_topic = 'NON_PAYMENT_LADDER';
     } else if (/\b(send\s+(?:signed\s+)?pod|(?:missing|is\s+missing)\s+pod|pod\s+is\s+missing|clean\s+bol|proof\s+of\s+delivery)\b/i.test(text)) {
       out.paperwork_topic = 'POD_CHASE';

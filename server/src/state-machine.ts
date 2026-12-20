@@ -492,7 +492,7 @@ export class CallSessionEngine {
     const t = text;
     if (/\b(?:lost (?:the )?receipt|no receipt|lumper receipt)\b/i.test(t)) return 'LUMPER_RECEIPT';
     if (/\b(?:notice of assignment|factoring noa|remit-to)\b/i.test(t)) return 'FACTORING_NOA';
-    if (/\b(?:unpaid|will not pay|won'?t pay|non-?payment|past due|days? (?:late|overdue))\b/i.test(t) && /\b(?:invoice|broker|pay|payment)\b/i.test(t)) return 'NON_PAYMENT_LADDER';
+    if (/\b(?:unpaid|non-?payment|past due|days? (?:late|overdue)|hasn'?t paid|have not paid|didn'?t pay)\b/i.test(t) && /\b(?:invoice|broker|payment|past due|overdue|unpaid)\b/i.test(t) && !/\bwill\s+not\s+pay\s+a\s+penny\s+more\b/i.test(t)) return 'NON_PAYMENT_LADDER';
     if (/\bpod\b[^.!?]{0,40}\b(?:missing|lost|never|no)\b|\bmissing\b[^.!?]{0,20}\bpod\b/i.test(t)) return 'POD_CHASE';
     if (/\bquick pay\b/i.test(t)) return 'QUICK_PAY_COMPARE';
     if (/\b(?:dispatch )?(?:fee|invoice)\b[^.!?]{0,30}\boverdue\b|\boverdue\b[^.!?]{0,30}\b(?:fee|invoice)\b/i.test(t)) return 'FEE_COLLECTION_LADDER';
@@ -2398,7 +2398,7 @@ export class CallSessionEngine {
     const paperworkDetected = this.detectPaperworkTopic(clean, ex);
     if (paperworkDetected && this.facts.call_mode !== 'CARRIER_SALES') {
       const unresolvedStatement =
-        /\b(?:unpaid|will not pay|won'?t pay|missing|lost|no receipt|overdue|past due|paid (?:the )?carrier directly|wrong|mismatch)\b/i.test(clean) &&
+        /\b(?:unpaid|missing|lost|no receipt|overdue|past due|paid (?:the )?carrier directly|wrong|mismatch)\b/i.test(clean) && !/\bwill\s+not\s+pay\s+a\s+penny\s+more\b/i.test(clean) &&
         !/\b(?:how does|how do|clarify|explain)\b/i.test(clean);
       if (this.facts.call_mode === 'PROBLEM' || this.facts.call_mode === 'EMERGENCY' || unresolvedStatement) {
         this.paperworkTopic = paperworkDetected;
@@ -6714,12 +6714,35 @@ export class CallSessionEngine {
         if (/\bsteel\s+coils?\b/i.test(joined)) {
           addNote(/\btarped\b/i.test(joined) ? 'Cargo: steel coils, tarped' : 'Cargo: steel coils');
         }
-        const repairM = joined.match(
-          /\b(?:mobile\s+tire(?:\s+guy)?|tire\s+shop|tow(?:\s+truck)?|mechanic|repair)\b[^.!?\n]{0,50}?\b(?:eta|rolling|minimum|out)\b[^.!?\n]{0,30}?\b(one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/i
-        );
-        if (repairM) {
-          addNote(`Repair ETA: ${repairM[1].toLowerCase()} ${repairM[2].toLowerCase()}`);
+        {
+          let lastEta: string | null = null;
+          for (const m of joined.matchAll(/\b(?:mobile\s+(?:tire(?:\s+guy)?|mechanic)|tire\s+shop|tow(?:\s+truck)?|mechanic|repair)\b[^.!?\n]{0,60}?\b(?:eta|rolling|minimum|out)\b[^.!?\n]{0,30}?\b(forty[-\s]five|one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/gi)) {
+            lastEta = `Repair ETA: ${m[1].toLowerCase()} ${m[2].toLowerCase()}`;
+          }
+          for (const m of joined.matchAll(/\beta\b[^.!?\n]{0,16}?\b(forty[-\s]five|one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/gi)) {
+            lastEta = `Repair ETA: ${m[1].toLowerCase()} ${m[2].toLowerCase()}`;
+          }
+          if (lastEta) {
+            this.facts.accessorial_notes = this.facts.accessorial_notes.filter((n) => !n.startsWith('Repair ETA:'));
+            addNote(lastEta);
+          }
         }
+        const setBox = joined.match(/\bset\s*point\s+(minus|negative)?\s*(\d{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty)\b[^.!?\n]{0,60}?\bbox\b[^.!?\n]{0,30}?\b(?:up\s+to|at|is)\s+(minus|negative)?\s*(\d{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty)\s*(?:degrees?)?\b/i);
+        if (setBox) {
+          const words: Record<string, number> = { zero:0,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10,eleven:11,twelve:12,thirteen:13,fourteen:14,fifteen:15,sixteen:16,seventeen:17,eighteen:18,nineteen:19,twenty:20,thirty:30,forty:40 };
+          const sv = /^\d+$/.test(setBox[2]) ? Number(setBox[2]) : words[setBox[2].toLowerCase()];
+          const bv = /^\d+$/.test(setBox[4]) ? Number(setBox[4]) : words[setBox[4].toLowerCase()];
+          if (sv !== undefined && bv !== undefined) addNote(`Temp: set point ${setBox[1] ? '-' : ''}${sv}, box up to ${setBox[3] ? '-' : ''}${bv} degrees`);
+        }
+        if (/\bfrozen\s+chicken\b/i.test(joined)) addNote('Cargo: frozen chicken');
+        if (/\breefer\s+alarm\s+code\b|\balarm\s+code\s+is\s+showing\b/i.test(joined)) addNote('Reefer alarm code showing — photos needed');
+        if (/\bfuel\s+leaking\b|\bfuel\s+leak\b/i.test(joined)) addNote('Fuel leaking under unit — photos needed');
+        if (/\brework\s+fee\b/i.test(joined)) addNote('Rework fee threatened if appointment missed');
+        if (/\bpush(?:ed)?\s+(?:us\s+)?to\s+(monday|tuesday|wednesday|thursday|friday)\b/i.test(joined)) {
+          const day = joined.match(/\bpush(?:ed)?\s+(?:us\s+)?to\s+(monday|tuesday|wednesday|thursday|friday)\b/i)![1];
+          addNote(`Receiver may push appointment to ${day.charAt(0).toUpperCase() + day.slice(1).toLowerCase()} if missed`);
+        }
+        if (/\bhighway\s+patrol\b/i.test(joined)) addNote(/\bnobody\s+(?:was\s+)?(?:hit|hurt)\b/i.test(joined) ? 'Police: highway patrol on scene, nobody hit or hurt' : 'Police: highway patrol on scene');
         if (/\bstate\s+trooper\b|\btrooper\s+(?:just\s+)?pulled\s+up\b/i.test(joined)) {
           addNote(
             /\bnobody\s+(?:was\s+)?(?:hit|hurt)\b/i.test(joined)

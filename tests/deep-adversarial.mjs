@@ -1935,6 +1935,54 @@ await run('t35-carrier-prefs','CARRIER_SALES',[
 });
 
 
+// Tests 36-37: step deck label, spelled TONU, tart pay, rate-talk not
+// non-payment; cold-chain company, ETA fragment not company, reefer notes.
+await run('t36-stepdeck-tonu','BROKER',[
+ "This is Carla Jensen, Jensen Bridge Logistics out of Des Moines, Iowa. Do you have a step deck anywhere near Davenport today?",
+ "Machinery, Davenport, Iowa to Nashville, Tennessee, about five hundred sixty miles. I am paying fifteen hundred",
+ "all in tarp required.",
+ "Correction. Pickup is Bettendorf, Iowa, delivery is Bowling Green, Kentucky. Same money fifteen hundred.",
+ "Fifteen hundred is fair. The shipper will not pay a penny more.",
+ "Fine. Nineteen hundred. Detention sixty an hour after two hours free. Tart pay, one hundred flat. Deal?",
+ "Scratch that. Detention eighty an hour after one hour, written approval only, t o n u, two fifty flat if the shipper cancels after dispatch.",
+ "Alright. Twenty one fifty all in. Bettendorf to Bowling Green. Tarp required. Detention eighty after one. t o n u two fifty. Say yes, I send the rate con. What is your email?",
+ "Weight is forty six thousand, machine is eleven feet tall, and the driver must call the shipper one hour before arrival.",
+ "Send the setup packet. If the paperwork is clean, we are booked at twenty one fifty.",
+], r=>{
+  eq('t36-stepdeck-tonu','outcome callback not paperwork',r.outcome,'CALLBACK');
+  has('t36-stepdeck-tonu','step deck label',r.equipment_label,'step deck');
+  const notes=r.detention_lumper_tonu_notes.join('; ');
+  has('t36-stepdeck-tonu','tonu 250',notes,'TONU: $250');
+  has('t36-stepdeck-tonu','tarp required',notes,'Tarp: required');
+  has('t36-stepdeck-tonu','tarp pay',notes,'Tarp pay: $100');
+  has('t36-stepdeck-tonu','height',notes,'Height: 11 feet tall');
+  has('t36-stepdeck-tonu','call shipper',notes,'Call shipper one hour before arrival');
+  check('t36-stepdeck-tonu','no non payment ladder',!/non payment/i.test(r.next_action),r.next_action);
+});
+await run('t37-coldchain-reefer','PROBLEM',[
+ "Hi. This is Eddie Malone with Malone Cold Chain. I need help right now. My reefer driver says the temperature is climbing. Load number m c c four seven two nine. He has pulled over on i thirty",
+ "five near mile marker two eighteen.",
+ "Correction. It is i thirty five in Oklahoma, mile marker two eighteen, not Texas. The load is frozen chicken, set point minus five, and the box is already up to eighteen degrees. Delivery tomorrow six AM central in Kansas City, nobody is hurt.",
+ "The reefer mechanic says he is ninety minutes out, maybe two hours. My driver only has three hours left on his clock.",
+ "The receiver said if we miss the six AM appointment, they push us to Thursday and charge storage and a rework fee.",
+ "Driver sent photos. The reefer alarm code is showing and there is fuel leaking under the unit.",
+ "A highway patrol officer just pulled up behind him. Do we need a report if nobody hit anything?",
+ "Are you updating the broker every twenty minutes?",
+ "Okay. The mobile mechanic is rolling. ETA, forty five minutes. Delivery will still be late.",
+], r=>{
+  eq('t37-coldchain-reefer','company',r.broker_company,'Malone Cold Chain');
+  eq('t37-coldchain-reefer','outcome',r.outcome,'REEFER_SPOILAGE_RISK');
+  const notes=r.detention_lumper_tonu_notes.join('; ');
+  has('t37-coldchain-reefer','temp set box',notes,'set point -5, box up to 18');
+  has('t37-coldchain-reefer','frozen chicken',notes,'frozen chicken');
+  has('t37-coldchain-reefer','alarm code',notes,'alarm code');
+  has('t37-coldchain-reefer','fuel leak',notes,'Fuel leaking');
+  has('t37-coldchain-reefer','rework',notes,'Rework fee');
+  has('t37-coldchain-reefer','repair eta latest',notes,'Repair ETA: forty five minutes');
+  check('t37-coldchain-reefer','no eta company',!/forty five minutes/.test(r.broker_company),r.broker_company);
+});
+
+
 
 // Audit priority fixes (broker/carrier/problem/guard) — simulation only.
 const auditLoad = "This is Tom Reed with Reed Logistics. Dry van, Dallas Texas to Houston Texas, 240 miles, $700 all in, pickup tomorrow 9 AM.";

@@ -325,6 +325,7 @@ export function createCallReport(params: {
       rate_agreed: null,
       rate_per_mile: null,
       equipment: facts.equipment,
+      equipment_label: equipmentLabelOf(facts),
       pickup_datetime_us: timeUs,
       pickup_datetime_pkt: timePkt,
       delivery_datetime_us: facts.delivery_time_us || 'N/A',
@@ -420,6 +421,7 @@ export function createCallReport(params: {
     rate_agreed: facts.agreed_rate_total ?? (outcome === 'BOOKED' ? finalRate : null),
     rate_per_mile: rpm,
     equipment: facts.equipment,
+    equipment_label: equipmentLabelOf(facts),
     pickup_datetime_us: facts.pickup_time_us || facts.pickup_time_raw || 'Not specified',
     pickup_datetime_pkt: facts.pickup_time_pkt || 'Not specified',
     delivery_datetime_us: facts.delivery_time_us || facts.delivery_time_raw || 'Not specified',
@@ -434,6 +436,13 @@ export function createCallReport(params: {
     transcript_lines: transcriptLines,
     flux_triggers: fluxTriggers,
   };
+}
+
+function equipmentLabelOf(facts: CallFacts): string | undefined {
+  if (facts.equipment_list?.length) {
+    return facts.equipment_list.map((e) => `${e.count ? `${e.count}x ` : ''}${String(e.equipment) === 'rgn' ? 'RGN' : String(e.equipment).replace(/_/g, ' ')}`).join(' + ');
+  }
+  return undefined;
 }
 
 export function formatReadableReportTxt(r: CallReport): string {
@@ -529,7 +538,7 @@ export function formatReadableReportTxt(r: CallReport): string {
     `Broker Name:     ${r.broker_name || '(blank)'}`,
     `Broker Company:  ${r.broker_company || '(blank)'}`,
     `Lane:            ${r.origin} -> ${r.destination}`,
-    `Equipment:       ${(r.equipment || 'Not specified').replace('_', ' ').toUpperCase()}`,
+    `Equipment:       ${(r.equipment_label || (r.equipment || 'Not specified').replace(/_/g, ' ')).toUpperCase()}`,
     `Loaded Miles:    ${r.loaded_miles ?? 'N/A'}`,
     `Deadhead Miles:  ${r.deadhead_miles ?? 'N/A'}`,
     `Initial Offer:   ${r.rate_offered_initial !== null ? `$${r.rate_offered_initial.toLocaleString()}` : 'N/A'}`,
