@@ -32,7 +32,7 @@ import type {
   NextMovePrediction,
   PaperworkTopic,
   RateEvaluation,
-  TriggerLogEntry,
+  TriggerLogEntry, TurnTimelineEntry,
   TurnTrigger,
 } from './types.js';
 
@@ -107,6 +107,10 @@ export class CallSessionEngine {
   private currentSequenceId = 0;
   private lastTurnTrigger: TurnTrigger | null = null;
   private fluxTriggers: TriggerLogEntry[] = [];
+  private turnTimeline: TurnTimelineEntry[] = [];
+  private timelineBaseMs: number | null = null;
+  private cityStateSeen = new Map<string,string>();
+  private laneLabelLocked = false;
   private lastNonBackchannelDirective: CopilotDirective | null = null;
   private pendingSilenceBanner: string | null = null;
   private peakBrokerTone: BrokerTone = 'NEUTRAL';
@@ -920,10 +924,15 @@ export class CallSessionEngine {
       }
       if (equipment === 'dryvan' || equipment === 'van') equipment = 'dry_van';
       if (!equipment) continue;
+      // Broker load = ONE equipment type. Later comparison mentions
+      // ("my regular step deck", tarp inference) never add a second
+      // type (Test 43: STEP DECK + FLATBED). Only an explicit
+      // correction replaces it. Counts are fleet-only, never broker.
+      if (this.facts.call_mode !== 'CARRIER_SALES') count = null;
       const existing = this.carrierEquipmentList.find((e) => e.equipment === equipment);
       if (existing) {
         if (count !== null) existing.count = Math.max(existing.count ?? 0, count);
-      } else {
+      } else if (this.facts.call_mode === 'CARRIER_SALES' || this.carrierEquipmentList.length === 0 || isFleetCorrection) {
         this.carrierEquipmentList.push({ equipment, count });
       }
     }
@@ -1280,6 +1289,58 @@ export class CallSessionEngine {
       }
     }
     return `${market.city}, ${market.state}`;
+  }
+
+
+  // Spoken lane LABEL layer (Test 43): market table does not know every
+  // town (Weatherford TX, Broken Arrow OK). Explicit spoken endpoints
+  // win as labels; reference cities ("west of Fort Worth") never do.
+  private applySpokenLaneLabels(clean: string): void {
+    if (this.facts.call_mode === 'CARRIER_SALES') return;
+    const STATES: Record<string,string> = {texas:'TX',oklahoma:'OK',kansas:'KS',arkansas:'AR',missouri:'MO',colorado:'CO','new mexico':'NM',arizona:'AZ',california:'CA',ohio:'OH',indiana:'IN',illinois:'IL',tennessee:'TN',georgia:'GA',florida:'FL',alabama:'AL',louisiana:'LA',mississippi:'MS',kentucky:'KY',nebraska:'NE',iowa:'IA',minnesota:'MN',wisconsin:'WI',michigan:'MI',pennsylvania:'PA',virginia:'VA','north carolina':'NC','south carolina':'SC','new york':'NY',oregon:'OR',washington:'WA',nevada:'NV',utah:'UT',idaho:'ID',montana:'MT',wyoming:'WY','south dakota':'SD','north dakota':'ND','west virginia':'WV',maryland:'MD',delaware:'DE','new jersey':'NJ',connecticut:'CT',massachusetts:'MA',vermont:'VT','new hampshire':'NH',maine:'ME','rhode island':'RI'};
+    const stateAlt = Object.keys(STATES).sort((a,b)=>b.length-a.length).join('|');
+    const cityPat = `([A-Z][a-z]+(?:\\s+[A-Z][a-z]+){0,2})\\s*,\\s*(${stateAlt})\\b`;
+    // remember city->state from any mention
+    for (const m of clean.matchAll(new RegExp(cityPat,'gi'))) {
+      this.cityStateSeen.set(m[1].toLowerCase(), STATES[m[2].toLowerCase()]);
+    }
+    const label = (rawCity: string, state?: string) => {
+      let city = rawCity.trim();
+      for (let i=0;i<4;i++) city = city.replace(/^(?:Flatbed|Reefer|Dry Van|Step Deck|Conestoga|Hotshot|AM|PM|Morning|Afternoon|Evening|out of|picking up|pick up|up|in|at|to|from|near|pickup|delivery|origin|destination|delivering|loading)\s+/i,'');
+      const st = state ? STATES[state.toLowerCase()] : this.cityStateSeen.get(city.toLowerCase());
+      return st ? `${city}, ${st}` : city;
+    };
+    const isRef = (idx: number) => /\b(?:west|east|north|south|near|outside(?:\s+of)?|across\s+the\s+river\s+from)\s+(?:of\s+)?$/i.test(clean.slice(Math.max(0,idx-32),idx));
+    let setOrigin = '', setDest = '';
+    // Correction form: "Pickup is not Dallas. It is Weatherford, Texas,
+    // west of Fort Worth, and delivery is not Tulsa. It is Broken Arrow, Oklahoma."
+    const corrO = clean.match(new RegExp(`\\bpickup\\s+is\\s+not\\b[^.!?]*[.!?]\\s*it\\s+is\\s+${cityPat}`,'i'));
+    if (corrO) setOrigin = label(corrO[1], corrO[2]);
+    const corrD = clean.match(new RegExp(`\\bdelivery\\s+is\\s+not\\b[^.!?]*[.!?]\\s*it\\s+is\\s+${cityPat}`,'i'));
+    if (corrD) setDest = label(corrD[1], corrD[2]);
+    // "pickup is X, ST" / "delivery is X, ST" (not negated)
+    if (!setOrigin) { const m = clean.match(new RegExp(`\\b(?:pickup|origin)\\s+is\\s+(?:in\\s+|at\\s+)?${cityPat}`,'i')); if (m && !isRef(m.index??0)) setOrigin = label(m[1],m[2]); }
+    if (!setDest) { const m = clean.match(new RegExp(`\\b(?:delivery|destination)\\s+is\\s+(?:in\\s+|at\\s+)?${cityPat}`,'i')); if (m && !isRef(m.index??0)) setDest = label(m[1],m[2]); }
+    // Explicit lane "X, ST to Y, ST" and bare "X to Y" when both known
+    if (!setOrigin && !setDest) {
+      const m = clean.match(new RegExp(`${cityPat}[^.!?]{0,40}?\\bto\\s+${cityPat}`,'i'));
+      if (m && !isRef(m.index??0)) { setOrigin = label(m[1],m[2]); setDest = label(m[3],m[4]); }
+    }
+    if (!setOrigin && !setDest && /\b(?:correction|all in|pick ?up|delivery)\b/i.test(clean)) {
+      const m = clean.match(/\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\s+to\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b/);
+      if (m && this.cityStateSeen.has(m[1].toLowerCase()) && this.cityStateSeen.has(m[2].toLowerCase())) {
+        setOrigin = label(m[1]); setDest = label(m[2]);
+      }
+    }
+    if (setOrigin && setDest && setOrigin !== setDest) {
+      this.facts.origin_text = setOrigin;
+      this.facts.destination_text = setDest;
+      this.laneLabelLocked = true;
+    } else if (setOrigin && (corrO || !this.laneLabelLocked)) {
+      this.facts.origin_text = setOrigin;
+    } else if (setDest && (corrD || !this.laneLabelLocked)) {
+      this.facts.destination_text = setDest;
+    }
   }
 
   private mergeOriginDestination(ex: ExtractedEntities, evalText: string): boolean {
@@ -2189,6 +2250,18 @@ export class CallSessionEngine {
       });
     }
 
+    // SAWAL-JAWAB TIME LOG: har turn ka time + SAY THIS time + delay.
+    if (this.timelineBaseMs === null) {
+      const fromStart = turnReceivedMs - this.startedAt.getTime();
+      this.timelineBaseMs = fromStart >= 0 && fromStart < 15*60*1000 ? this.startedAt.getTime() : turnReceivedMs;
+    }
+    const timelineEntry: TurnTimelineEntry = {
+      turn_index: this.currentTurnIndex, sequence_id: this.currentSequenceId,
+      speaker: this.initialCallMode === 'CARRIER_SALES' ? 'Carrier' : this.initialCallMode === 'PROBLEM' || this.initialCallMode === 'EMERGENCY' ? 'Speaker' : 'Broker',
+      transcript: clean, speech_offset_ms: Math.max(0, turnReceivedMs - this.timelineBaseMs),
+      say_offset_ms: null, say_this: null, delay_ms: null, status: 'NO_REPLY',
+    };
+    this.turnTimeline.push(timelineEntry);
     const { ex, evalText } = this.extractWithWindow(clean);
     // Fee question on an established broker load / live problem call:
     // deflect, never flip to carrier sales or leak the carrier fee.
@@ -2271,6 +2344,7 @@ export class CallSessionEngine {
       !ex.pickup_tz_explicit
     ) {
       this.transcriptLines.push(`Broker: ${clean}`);
+      timelineEntry.status = 'BACKCHANNEL_NO_REPLY';
       return null;
     }
 
@@ -2805,6 +2879,7 @@ export class CallSessionEngine {
       // Problem/emergency calls: a delivery city is not a lane origin.
       if (!((this.initialCallMode === 'PROBLEM' || this.initialCallMode === 'EMERGENCY') && !(ex.total_rate && ex.loaded_miles))) {
         this.mergeOriginDestination(ex, evalText);
+        this.applySpokenLaneLabels(clean);
       }
     }
     if (this.facts.call_mode !== 'CARRIER_SALES' && ex.loaded_miles) this.facts.loaded_miles = ex.loaded_miles;
@@ -2816,7 +2891,8 @@ export class CallSessionEngine {
         new Set([...(this.facts.load_notes || []), ...ex.load_notes])
       );
     }
-    if (ex.needs_tarp) this.facts.needs_tarp = true;
+    if (ex.needs_tarp === true) this.facts.needs_tarp = true;
+    else if (ex.needs_tarp === false) this.facts.needs_tarp = false;
     if (ex.load_number && this.facts.call_mode !== 'CARRIER_SALES' &&
         !(this.facts.weight_lbs && Number(ex.load_number) === this.facts.weight_lbs)) {
       this.facts.load_number = ex.load_number;
@@ -3240,6 +3316,11 @@ export class CallSessionEngine {
       if (turnIdForCall === this.currentTurnIndex) {
         this.lastNonBackchannelDirective = dir;
       }
+      timelineEntry.say_offset_ms = Math.max(0, Date.now() - (this.timelineBaseMs ?? turnReceivedMs));
+      timelineEntry.say_this = validated.say_this;
+      timelineEntry.delay_ms = Math.max(0, timelineEntry.say_offset_ms - timelineEntry.speech_offset_ms);
+      timelineEntry.status = 'ANSWERED';
+      timelineEntry.decision_badge = validated.decision_badge;
       return dir;
     };
 
@@ -3343,6 +3424,34 @@ export class CallSessionEngine {
         'LISTENING — GO ON',
         'FAST_PATH'
       );
+    }
+
+
+    // QUESTION-FIRST (Test 43): direct broker sawal ka direct jawab pehle,
+    // generic stall/counter baad me. Email, readback, booked yes/no,
+    // fee-with-shipper aur equipment availability kabhi shadow nahi honge.
+    if (this.facts.call_mode === 'BROKER' || this.initialCallMode === 'BROKER') {
+      const equipLabel = this.carrierEquipmentList[0]?.equipment?.replace(/_/g,' ') || this.facts.equipment.replace(/_/g,' ');
+      if (/\bwhat email\b|\bemail do i send\b|\bwhere do i send the rate confirmation\b/i.test(clean)) {
+        return done('Please send the rate confirmation to dispatchgohar@gmail.com. I will confirm the carrier paperwork in writing right away.','Email sawal ka seedha jawab — dispatchgohar@gmail.com','EMAIL ANSWER','FAST_PATH');
+      }
+      if (/\bread (?:the whole deal|it all|everything) back\b|\breadback\b/i.test(clean)) {
+        const rate = this.facts.agreed_rate_total || this.facts.broker_offer_total;
+        const notesJoined = [...(this.facts.accessorial_notes||[]), ...(this.facts.load_notes||[])].join('; ');
+        const detM = notesJoined.match(/Detention:\s*\$(\d+)\/hr(?:\s+after\s+(\d+)\s*hr)?/i);
+        const tonuM = notesJoined.match(/TONU:\s*\$(\d+)/i);
+        const det = detM ? `detention $${detM[1]} an hour${detM[2] ? ` after ${detM[2]} hour free` : ''}` : 'detention as agreed in writing';
+        const tonu = tonuM ? `TONU $${tonuM[1]}` : 'TONU as agreed in writing';
+        const wt = this.facts.weight_lbs ? `${this.facts.weight_lbs.toLocaleString()} pounds, ` : '';
+        return done(`Readback: ${this.facts.origin_text || 'pickup'} to ${this.facts.destination_text || 'delivery'}, ${wt}${rate ? `$${rate.toLocaleString()} all-in, ` : ''}${det}, ${tonu}. Pickup ${this.facts.pickup_time_us || this.facts.pickup_time_raw || 'as stated'}, delivery ${this.facts.delivery_time_us || this.facts.delivery_time_raw || 'as stated'} — please confirm that is correct.`,'Readback sawal par poora deal wapas parho, paperwork stall nahi','READBACK','FAST_PATH');
+      }
+      if (/\bdo not discuss your dispatcher fee with my shipper\b|\bdon'?t discuss.*fee.*shipper\b/i.test(clean)) {
+        const rate = this.facts.agreed_rate_total || this.facts.broker_offer_total;
+        return done(`Understood — I will not discuss my dispatcher fee with your shipper. At ${rate ? `$${rate.toLocaleString()}` : 'that rate'} we are pending carrier paperwork, so not booked until that is confirmed in writing.`,'Fee shipper se discuss nahi hogi; booked ka sach jawab, jhoot nahi','FEE DEFLECT + BOOKED ANSWER','FAST_PATH');
+      }
+      if (/\bdo you have an?\s+(?:step deck|flatbed|reefer|dry van|conestoga|hotshot)\b/i.test(clean) && !this.facts.broker_offer_total) {
+        return done(`Let me confirm our ${equipLabel} availability for you in sixty seconds so I give you the accurate answer. What lane and rate do you have?`,'Equipment sawal: profile truth stall, ghalat equipment claim nahi','EQUIPMENT AVAILABILITY','FAST_PATH');
+      }
     }
 
     // 0) Pakistan-time and phone-number questions (broker/problem): answer
@@ -5778,9 +5887,7 @@ export class CallSessionEngine {
       }
       if (ex.operational_question === 'EQUIPMENT_SPECS' && !(this.lastEvaluation?.hard_refuse_reasons?.length)) {
         return done(
-          profile.trailer_length_ft
-            ? `We run a ${profile.trailer_length_ft}-foot ${this.facts.equipment.replace('_', ' ')} — let me double-check that exact trailer equipment detail with my driver in sixty seconds so I give you the accurate answer.`
-            : `Let me double-check the exact trailer length and equipment detail with my driver in sixty seconds so I give you the accurate answer.`,
+          `Let me confirm the exact ${this.carrierEquipmentList[0]?.equipment?.replace(/_/g,' ') || this.facts.equipment.replace('_',' ')} equipment detail with my carrier in sixty seconds so I give you the accurate answer.`,
           'Equipment detail confirm kar ke sach batao (galat wada nahi)',
           'EQUIPMENT CHECK (STALL)',
           'FAST_PATH'
@@ -6380,6 +6487,19 @@ export class CallSessionEngine {
         : ev.posted_old_leverage
         ? `this load has been sitting and we can cover your pickup window`
         : `diesel and deadhead costs on this lane are high right now`;
+      if (sameOfferContinuation && this.facts.counters_made >= 1) {
+        const ack = /\bbudget\b|\bwill not move\b|\bcan you cover\b/i.test(clean)
+          ? `I understand $${this.facts.broker_offer_total?.toLocaleString()} is your budget, and I cannot cover it at that number.`
+          : /\bclean and dry\b|\bramps?\b|\bchains?\b/i.test(clean)
+            ? `Noted on the equipment requirements for ${origName} to ${destName}.`
+            : `Understood — ${origName} to ${destName} noted.`;
+        return done(
+          `${ack} I still need $${ev.counter_1_total.toLocaleString()} all-in to cover it; can your customer approve that?`,
+          'Broker ne wahi paisa dohraya — wahi counter line repeat mat karo, short hold + lane confirm',
+          `HOLD $${ev.counter_1_total.toLocaleString()} (NO REPEAT)`,
+          'FAST_PATH'
+        );
+      }
       const say = `${prefix}Thank you for the details — because ${reasonClause}, can we do $${ev.counter_1_total.toLocaleString()} all-in? We can confirm right now and send our packet in five minutes.`.replace(/\s+/g, ' ').trim();
       const why = ev.below_red_round_trip_target
         ? `RED MARKET (${destName}) round-trip target ~$${ev.red_round_trip_target?.toLocaleString()} — $${ev.counter_1_total.toLocaleString()} ($${ev.counter_1_rpm}/mi) maango, phir CHUP RAHO`
@@ -7307,6 +7427,7 @@ export class CallSessionEngine {
       transcriptLines: this.transcriptLines,
       rateConReceived,
       fluxTriggers: this.fluxTriggers,
+      turnTimeline: this.turnTimeline,
       marketColor: this.lastEvaluation?.market_color,
       carrierDecisionFlag: this.lastEvaluation?.carrier_decision_flag || null,
     });

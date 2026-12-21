@@ -266,6 +266,7 @@ export interface CallReport {
   driver_email_draft: string;
   transcript_lines: string[];
   flux_triggers?: TriggerLogEntry[];
+  turn_timeline?: Array<{turn_index:number;sequence_id:number;speaker:string;transcript:string;speech_offset_ms:number;say_offset_ms:number|null;say_this:string|null;delay_ms:number|null;status:string;decision_badge?:string}>;
 }
 
 export interface CallbackReminder {

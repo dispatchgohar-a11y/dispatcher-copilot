@@ -138,6 +138,18 @@ export type CallStage =
 
 export type TurnTrigger = 'model' | 'manual' | 'timeout';
 
+export interface TurnTimelineEntry {
+  turn_index: number;
+  sequence_id: number;
+  speaker: string;
+  transcript: string;
+  speech_offset_ms: number;
+  say_offset_ms: number | null;
+  say_this: string | null;
+  delay_ms: number | null;
+  status: 'ANSWERED' | 'NO_REPLY' | 'BACKCHANNEL_NO_REPLY';
+  decision_badge?: string;
+}
 export interface TriggerLogEntry {
   turn_index: number;
   sequence_id: number;
@@ -584,6 +596,7 @@ export interface CallReport {
   driver_email_draft: string;
   transcript_lines: string[];
   flux_triggers?: TriggerLogEntry[];
+  turn_timeline?: TurnTimelineEntry[];
 }
 
 export interface CallbackReminder {

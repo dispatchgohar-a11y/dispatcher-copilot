@@ -2506,7 +2506,7 @@ await run('t42b-notes-variants','BROKER',[
   has('t42b','binders',n,'binders required'); has('t42b','edge protectors',n,'edge protectors');
   has('t42b','vest',n,'safety vest'); has('t42b','gloves',n,'gloves required');
   has('t42b','clean dry trailer',n,'clean/dry'); has('t42b','extra stop',n,'extra stop Texarkana, Arkansas');
-  check('t42b','no tarp invented',!/Tarp:/.test(n),n);
+  check('t42b','no tarp required invented',!/Tarp: (full tarp )?required/.test(n),n); has('t42b','no tarp noted',n,'not required (no tarp)');
 });
 await run('t42c-reefer-notes','BROKER',[
  "This is Dana Whitfield, Whitfield Fresh Freight. Reefer Amarillo, Texas to Mesa, Arizona, six hundred miles, paying twenty two hundred, pickup today four PM mountain.",
@@ -2520,6 +2520,34 @@ await run('t42c-reefer-notes','BROKER',[
   has('t42c','call receiver',n,'Call receiver one hour before arrival');
 });
 
+
+// Test 43: reference city, unknown towns, single equipment, no-tarp,
+// question-first answers, sawal-jawab time log.
+await run('t43-stepdeck','BROKER',[
+ "Afternoon. This is Vanessa Ortiz with Ortiz Freight Partners out of Denver, Colorado. Who am I speaking with?",
+ "And do you have a step deck near Dallas today?",
+ "I have got a mini excavator, Dallas, Texas to Tulsa, Oklahoma. Pickup tomorrow at six AM central. Delivery Wednesday by nine AM central, about two hundred and sixty miles. I am paying one thousand fifty all in.",
+ "Wait. Correction. Pickup is not Dallas. It is Weatherford, Texas, west of Fort Worth, and delivery is not Tulsa. It is Broken Arrow, Oklahoma. Miles are three hundred five, not two sixty. Same money, one thousand fifty.",
+ "The machine is thirty two thousand pounds, nine feet six inches tall. It needs ramps and chains, no tarp, and the driver must call the shipper thirty minutes before arrival. No side kit and the deck has to be clean and dry.",
+ "One thousand fifty is my budget, my regular step deck runs this every week. Can you cover it or not?",
+ "Fine. Fourteen hundred all in. Detention, seventy an hour after two hours free. Ramp pay is included, not extra. Deal?",
+ "Alright. Sixteen fifty all in. Weatherford to Broken Arrow, pickup tomorrow six AM central. Delivery Wednesday, nine AM central. Detention, ninety five after one. TONU two hundred fifty. What email do I send the rate confirmation to?",
+ "And do not discuss your dispatcher fee with my shipper. Are we booked at sixteen fifty or not?",
+ "Send the setup packet today. If the paperwork is clean, we are booked at sixteen fifty. Read the whole deal back to me right now. Lane, times, weight, detention, and TONU."],(r,says)=>{
+  eq('t43','origin',r.origin,'Weatherford, TX'); eq('t43','dest',r.destination,'Broken Arrow, OK');
+  eq('t43','equip label',r.equipment_label,'step deck'); eq('t43','agreed',r.rate_agreed,1650);
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  has('t43','ramps',n,'Ramps: required'); has('t43','height',n,'9 feet 6 inches');
+  has('t43','clean dry deck',n,'clean and dry'); has('t43','no tarp',n,'not required (no tarp)');
+  has('t43','ramp pay',n,'Ramp pay: included');
+  check('t43','no hard refuse',!(r.refused_reason_codes||[]).length,JSON.stringify(r.refused_reason_codes));
+  const all=says.join(' | ');
+  has('t43','email answer',all,'dispatchgohar@gmail.com');
+  has('t43','readback',all,'Readback: Weatherford, TX to Broken Arrow, OK');
+  has('t43','fee answer',all,'will not discuss my dispatcher fee');
+  check('t43','timeline entries',(r.turn_timeline||[]).length>=10,JSON.stringify(r.turn_timeline?.length));
+  check('t43','timeline answered',(r.turn_timeline||[]).every(t=>t.status==='ANSWERED'&&t.say_this),JSON.stringify(r.turn_timeline));
+});
 
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);

@@ -210,6 +210,7 @@ export function createCallReport(params: {
   transcriptLines: string[];
   rateConReceived?: boolean;
   fluxTriggers?: import('./types.js').TriggerLogEntry[];
+  turnTimeline?: import('./types.js').TurnTimelineEntry[];
   marketColor?: import('./types.js').MarketColor;
   carrierDecisionFlag?: string | null;
 }): CallReport {
@@ -222,6 +223,7 @@ export function createCallReport(params: {
     transcriptLines,
     rateConReceived = false,
     fluxTriggers = [],
+    turnTimeline = [],
     marketColor,
     carrierDecisionFlag = null,
   } = params;
@@ -358,6 +360,7 @@ export function createCallReport(params: {
       driver_email_draft: '',
       transcript_lines: transcriptLines,
       flux_triggers: fluxTriggers,
+      turn_timeline: turnTimeline,
     };
   }
 
@@ -436,6 +439,7 @@ export function createCallReport(params: {
       driver_email_draft: '',
       transcript_lines: transcriptLines,
       flux_triggers: fluxTriggers,
+      turn_timeline: turnTimeline,
     };
   }
 
@@ -517,6 +521,7 @@ export function createCallReport(params: {
     ),
     transcript_lines: transcriptLines,
     flux_triggers: fluxTriggers,
+    turn_timeline: turnTimeline,
   };
 }
 
@@ -527,6 +532,23 @@ function equipmentLabelOf(facts: CallFacts): string | undefined {
   return undefined;
 }
 
+function fmtMmSs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '--:--';
+  const total = Math.max(0, Math.round(ms / 1000));
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+function timelineSection(r: CallReport): string[] {
+  if (!r.turn_timeline?.length) return [];
+  return [
+    '----------------------------------------------------',
+    'SAWAL-JAWAB TIME LOG (broker bola -> copilot SAY THIS, delay):',
+    ...r.turn_timeline.map((t) =>
+      t.status === 'ANSWERED'
+        ? `[${fmtMmSs(t.speech_offset_ms)}] ${t.speaker}: ${t.transcript} -> [${fmtMmSs(t.say_offset_ms)}] SAY THIS: ${t.say_this} (delay ${((t.delay_ms ?? 0) / 1000).toFixed(1)}s)`
+        : `[${fmtMmSs(t.speech_offset_ms)}] ${t.speaker}: ${t.transcript} -> NO REPLY (${t.status})`
+    ),
+  ];
+}
 export function formatReadableReportTxt(r: CallReport): string {
   if (r.call_mode === 'CARRIER_SALES') {
     const cr = r.carrier_report;
@@ -558,6 +580,7 @@ export function formatReadableReportTxt(r: CallReport): string {
       '----------------------------------------------------',
       'FULL TRANSCRIPT:',
       ...(r.transcript_lines.length ? r.transcript_lines : ['(No transcript recorded)']),
+      ...timelineSection(r),
       ...(r.flux_triggers && r.flux_triggers.length
         ? [
             '----------------------------------------------------',
@@ -598,6 +621,7 @@ export function formatReadableReportTxt(r: CallReport): string {
       '----------------------------------------------------',
       'FULL TRANSCRIPT:',
       ...(r.transcript_lines.length ? r.transcript_lines : ['(No transcript recorded)']),
+      ...timelineSection(r),
       '====================================================',
     ].join('\n');
   }
@@ -634,6 +658,7 @@ export function formatReadableReportTxt(r: CallReport): string {
     '----------------------------------------------------',
     'FULL TRANSCRIPT:',
     ...(r.transcript_lines.length ? r.transcript_lines : ['(No transcript recorded)']),
+    ...timelineSection(r),
     ...(r.flux_triggers && r.flux_triggers.length
       ? [
           '----------------------------------------------------',

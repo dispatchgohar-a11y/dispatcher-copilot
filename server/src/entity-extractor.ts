@@ -1996,7 +1996,7 @@ export class EntityExtractor {
         // Cargo-only inference, never from a negated/past mention.
         out.equipment = 'reefer';
         out.equipment_list = [{ equipment: 'reefer' }];
-      } else if (/\btarps?\b/i.test(text) && /\b(?:need|needs|required|must|with)\b[^.!?\n]{0,24}\btarps?\b/i.test(text)) {
+      } else if (/\b(?:need|needs|required|must|with)\b[^.!?\n]{0,24}\btarps?\b/i.test(text) && !/\b(?:no|not|never|without)\s+(?:a\s+)?tarps?\b/i.test(text)) {
         out.equipment = 'flatbed';
         out.equipment_list = [{ equipment: 'flatbed' }];
       }
@@ -2492,6 +2492,16 @@ export class EntityExtractor {
         const spanStart = (m.index ?? 0) + m[0].indexOf(m[1]);
         blankStopCities(spanStart, m[1]);
       }
+      // Reference cities are NOT lane endpoints: "Weatherford, Texas,
+      // west of Fort Worth" (Test 43), "just south of Amarillo",
+      // "near Dallas", "across the river from Cincinnati". Blank the
+      // reference city phrase so it can never become origin/destination.
+      for (const m of text.matchAll(
+        /\b(?:west|east|north|south|northeast|northwest|southeast|southwest|near|just\s+outside|outside(?:\s+of)?|across\s+the\s+river\s+from|just\s+across\s+the\s+river\s+from|minutes?\s+(?:from|outside)|miles?\s+(?:from|outside))\s+(?:of\s+|from\s+)?([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}(?:\s*,\s*[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?)?)/g
+      )) {
+        const cityStart = (m.index ?? 0) + m[0].indexOf(m[1]);
+        blank(cityStart, cityStart + m[1].length);
+      }
       return chars.join('');
     })();
 
@@ -2925,6 +2935,22 @@ export class EntityExtractor {
         );
         if (callBeforeM && !/shipper/i.test(callBeforeM[1])) {
           notes.push(`Call ${callBeforeM[1].toLowerCase()} ${callBeforeM[2].toLowerCase()} ${callBeforeM[3].toLowerCase()} before arrival`);
+        }
+      }
+      addReqNote: {
+        const req2 = (item: string): boolean =>
+          new RegExp(`\\b(?:needs?|needed|requires?|required|must\\s+(?:have|bring|use)|bring|has\\s+to\\s+have)\\b[^.!?\\n]{0,48}?(?:${item})\\b`, 'i').test(text) ||
+          new RegExp(`\\b(?:${item})\\s+(?:is\\s+|are\\s+)?(?:required|needed|mandatory)\\b`, 'i').test(text);
+        if (req2('ramps?') && !notes.includes('Ramps: required')) notes.push('Ramps: required');
+        if (/\bramp\s+pay\s+is\s+included\b|\bramps?\s+included\b/i.test(text)) notes.push('Ramp pay: included, not extra');
+        if (/\bno\s+tarp\b|\btarp\s+(?:is\s+)?not\s+(?:required|needed)\b/i.test(text)) notes.push('Tarp: not required (no tarp)');
+        if (/\bdeck\s+(?:has\s+to|must|needs?\s+to)\s+be\s+clean\s+and\s+dry\b|\bclean\s+and\s+dry\s+deck\b/i.test(text)) notes.push('Deck: must be clean and dry');
+        if (/\bloaded\s+photo\b|\bphoto\s+(?:of\s+the\s+)?(?:loaded|load)\b/i.test(text)) notes.push('Photo: loaded photo before leaving yard');
+        const h2 = text.match(/\b(\d{1,2}|eight|nine|ten|eleven|twelve|thirteen|fourteen)\s*(?:feet|foot|ft)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven)\s*(?:inches|inch|in)\s+tall\b/i);
+        if (h2) {
+          const fv = /^\d+$/.test(h2[1]) ? Number(h2[1]) : ONES[h2[1].toLowerCase()];
+          const iv = /^\d+$/.test(h2[2]) ? Number(h2[2]) : ONES[h2[2].toLowerCase()];
+          if (fv && iv !== undefined) notes.push(`Height: ${fv} feet ${iv} inches tall`);
         }
       }
       const tarpPayM = text.match(/\btarp\s+(?:pay|fee|money)\b[^.!?\n]{0,24}?\b(\d{2,4}|one\s+hundred|hundred|fifty|seventy[- ]five|one\s+fifty|two\s+fifty)\b/i);
@@ -4117,7 +4143,12 @@ export class EntityExtractor {
         out.extra_stops = cnt;
       }
     }
-    if (/\btarp(?:s|ed|ing)?\b/i.test(text)) {
+    // Tarp requirement only when positively required. "no tarp" /
+    // "tarp not required" (Test 43) must never set needs_tarp — that
+    // false flag hard-refused a $1,400 load (NO_TARP_EQUIPPED).
+    if (/\b(?:no|not|never|without)\s+(?:a\s+)?tarps?\b|\btarp\s+(?:is\s+)?not\s+(?:required|needed)\b/i.test(text)) {
+      out.needs_tarp = false;
+    } else if (/\b(?:needs?|required|requires?|must|full|with)\b[^.!?\n]{0,32}\btarp(?:s|ed|ing)?\b|\btarp(?:s|ed)?\s+(?:is\s+)?(?:required|needed)\b|\btarped\b/i.test(text)) {
       out.needs_tarp = true;
     }
     // Driver safe/unhurt is separate from responders confirmed:
