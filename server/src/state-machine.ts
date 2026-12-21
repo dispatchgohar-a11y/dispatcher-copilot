@@ -2225,8 +2225,8 @@ export class CallSessionEngine {
         [/\bdriver assist\b|\bhand unload\b|\bpallet jack\b|\binside delivery\b/i, 'Driver assist / inside delivery required'],
         [/\bdrop trailer\b|\bleaves the trailer\b/i, 'Drop trailer required'],
         [/\bchains\b[^.!?]{0,40}\b(?:load locks|e-track)|\bload locks\b|\be-track\b/i, 'Chains / load locks / e-track required'],
-        [/\btrailer (?:age|must be)|\bcarb\b/i, 'Trailer age / CARB requirement'],
-        [/\bprecool\b|\bpulp temp/i, 'Reefer precool / pulp temp required'],
+        [/\btrailer age\b|\btrailer must be (?:newer|no older|under|less than|\d{4} or newer)|\bno trailer older than\b|\bcarb(?:\s+compliant)?\b/i, 'Trailer age / CARB requirement'],
+        [/\bpre-?cool(?:ed|ing)?\b|\bpulp\s+(?:temp(?:erature)?|thermometer)\b/i, 'Reefer precool / pulp temp required'],
         [/\boversize\b|\bescort\b|\bpilot car\b/i, 'Oversize / escort required'],
       ];
       for (const [re, label] of reqs) {

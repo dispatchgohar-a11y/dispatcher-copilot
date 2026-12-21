@@ -2478,6 +2478,49 @@ await run('t41-carrier-next','CARRIER_SALES',[
 });
 
 
+// Test 42: flatbed securement/PPE/deck notes + uncounted second stop.
+await run('t42-flatbed-notes','BROKER',[
+ "Morning. This is Elena Brooks with Brooks Ridge Logistics out of Kansas City, Missouri. Do you have a flatbed near Saint Louis today?",
+ "Steel plate, Saint Louis, Missouri to Little Rock, Arkansas. Pickup tomorrow seven AM central, delivery Wednesday ten AM central, about three hundred thirty miles, paying nine hundred fifty all in.",
+ "Correction. Pickup is East Saint Louis, Illinois, delivery is Conway, Arkansas. Miles are three hundred fifty five, same money nine fifty.",
+ "The load is forty six thousand five hundred pounds of steel plate. It needs chains and a full tarp, no side kit. Driver must wear a hard hat and steel toe boots at pickup, and he cannot arrive with a",
+ "wet deck.",
+ "Fourteen hundred all in. East Saint Louis to Conway. Detention eighty five after one, written approval, t o n u two hundred.",
+ "One more change, receiver moved delivery to Wednesday one PM central, and there is a second stop in Searcy, Arkansas before Conway. Weight is still forty six thousand five hundred.",
+ "Send the setup packet. If the paperwork is clean, we are booked at fourteen hundred."],r=>{
+  eq('t42','origin',r.origin,'East Saint Louis, IL'); eq('t42','dest',r.destination,'Conway, AR');
+  eq('t42','agreed',r.rate_agreed,1400);
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  has('t42','full tarp',n,'full tarp'); has('t42','chains',n,'chains required');
+  has('t42','no side kit',n,'no side kit'); has('t42','hard hat',n,'hard hat');
+  has('t42','steel toe',n,'steel toe'); has('t42','wet deck',n,'wet deck');
+  has('t42','second stop Searcy',n,'second stop Searcy, Arkansas');
+});
+// Similar-notes variants + negations must not invent requirements.
+await run('t42b-notes-variants','BROKER',[
+ "This is Dan Reed, Reed Freight. Flatbed Chicago, Illinois to Dallas, Texas, nine hundred miles, paying thirty six hundred, pickup tomorrow eight AM central.",
+ "Bring eight binders and edge protectors. Safety vest required, and driver must wear gloves. Trailer must be clean and dry, washout receipt needed.",
+ "No tarp needed on this one. Extra stop at Texarkana, Arkansas, then final delivery Dallas.",
+ "If paperwork is clean we are booked at thirty six hundred."],r=>{
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  has('t42b','binders',n,'binders required'); has('t42b','edge protectors',n,'edge protectors');
+  has('t42b','vest',n,'safety vest'); has('t42b','gloves',n,'gloves required');
+  has('t42b','clean dry trailer',n,'clean/dry'); has('t42b','extra stop',n,'extra stop Texarkana, Arkansas');
+  check('t42b','no tarp invented',!/Tarp:/.test(n),n);
+});
+await run('t42c-reefer-notes','BROKER',[
+ "This is Dana Whitfield, Whitfield Fresh Freight. Reefer Amarillo, Texas to Mesa, Arizona, six hundred miles, paying twenty two hundred, pickup today four PM mountain.",
+ "Bagged salad, forty two thousand pounds. Reefer must be precooled and set at thirty four degrees continuous, not start stop. Driver needs a pulp thermometer reading at pickup and temperature checks every four hours.",
+ "Live load, live unload, strict appointment. Driver must call the receiver one hour before arrival.",
+ "If paperwork is clean we are booked at twenty two hundred."],r=>{
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  has('t42c','precooled',n,'precooled'); has('t42c','pulp thermometer',n,'pulp thermometer');
+  has('t42c','temp checks',n,'temperature checks every four hours');
+  has('t42c','live load',n,'live load'); has('t42c','strict appointment',n,'strict appointment');
+  has('t42c','call receiver',n,'Call receiver one hour before arrival');
+});
+
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

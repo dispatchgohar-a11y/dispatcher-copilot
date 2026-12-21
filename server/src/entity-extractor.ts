@@ -2811,24 +2811,122 @@ export class EntityExtractor {
           notes.push(`Temp: ${tempM[1] ? '-' : ''}${v}${tempM[4] ? ` ${tempM[4].toLowerCase()}` : ''}`);
         }
       }
-      const stopsM = text.match(/\b(\d+|one|two|three|four|five)\s+(?:total\s+)?stops?\b/i);
-      if (stopsM) {
-        const cnt = /^\d+$/.test(stopsM[1]) ? Number(stopsM[1]) : ONES[stopsM[1].toLowerCase()];
+      // Named stops with or without a count: "two stops, second stop
+      // Greenville, South Carolina" AND "there is a second stop in
+      // Searcy, Arkansas before Conway" (Test 42 — no count spoken).
+      {
+        const stateAlt = [...US_STATE_NAMES].sort((a, b) => b.length - a.length).join('|');
+        const namedStops: string[] = [];
+        const stopRe = new RegExp(
+          `\\b(first|second|third|fourth|extra|additional|final)\\s+stop\\s*,?\\s*(?:is\\s+|in\\s+|at\\s+)?([A-Z][a-z]+(?:\\s+[A-Z][a-z]+)?)\\s*,?\\s+(${stateAlt})\\b`,
+          'gi'
+        );
+        for (const m of text.matchAll(stopRe)) {
+          const city = m[2].trim();
+          const state = m[3].toLowerCase().split(/\s+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+          const label = `${m[1].toLowerCase()} stop ${city}, ${state}`;
+          if (!namedStops.includes(label)) namedStops.push(label);
+        }
+        const stopsM = text.match(/\b(\d+|one|two|three|four|five)\s+(?:total\s+)?stops?\b/i);
+        const cnt = stopsM
+          ? (/^\d+$/.test(stopsM[1]) ? Number(stopsM[1]) : ONES[stopsM[1].toLowerCase()])
+          : null;
         if (cnt && cnt >= 2 && cnt <= 10) {
-          const second = text.match(
-            /\bsecond\s+stop\s*,?\s*(?:is\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s*,?\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/
-          );
           notes.push(
-            second
-              ? `Stops: ${cnt} total, second stop ${second[1]}, ${second[2]}`
+            namedStops.length
+              ? `Stops: ${cnt} total, ${namedStops.join(', ')}`
               : `Stops: ${cnt} total`
           );
+        } else if (namedStops.length) {
+          notes.push(`Stops: ${namedStops.join(', ')}`);
+        } else if (/\bsecond\s+stop\b|\bextra\s+stop\b|\badditional\s+stop\b/i.test(text)) {
+          notes.push('Stops: extra stop (location not stated)');
         }
+        // An uncounted second/extra stop still prices as one extra stop.
+        if (!out.extra_stops && /\b(?:second|extra|additional)\s+stop\b/i.test(text)) {
+          out.extra_stops = 1;
+        }
+        if (/\bthird\s+stop\b/i.test(text)) out.extra_stops = Math.max(out.extra_stops || 0, 2);
       }
       if (/\b(?:must|needs?\s+to|has\s+to|have\s+to)\s+scale\b|\bscale\s+before\s+leaving\b/i.test(text)) {
         notes.push('Scale: driver must scale before leaving');
       }
-      if (/\btarp\s+(?:is\s+)?required\b|\brequires?\s+(?:a\s+)?tarp\b/i.test(text)) notes.push('Tarp: required');
+      // Securement / PPE / site requirements. A requirement cue must
+      // bind the item ("needs chains and a full tarp", "hard hat
+      // required", "must wear steel toe boots") so damage talk in a
+      // problem call ("one strap is cut", "tarp torn") and negations
+      // ("no tarp needed") never become requirements. Test 42 missed
+      // every one of these because only "tarp required" matched.
+      {
+        const cueBefore =
+          '(?:needs?|needed|requires?|required|must\\s+(?:have|bring|wear|use|arrive\\s+with)|bring|has\\s+to\\s+(?:have|wear|bring)|have\\s+to\\s+(?:have|wear|bring)|driver\\s+(?:needs?|must\\s+wear)|with)\\b[^.!?\\n]{0,48}?';
+        const cueAfter = '\\s+(?:is\\s+|are\\s+)?(?:required|needed|mandatory)\\b';
+        const req = (item: string): boolean =>
+          new RegExp(`\\b${cueBefore}(?:${item})\\b`, 'i').test(text) ||
+          new RegExp(`\\b(?:${item})${cueAfter}`, 'i').test(text);
+        const negated = (item: string): boolean =>
+          new RegExp(`\\b(?:no|not|never|without)\\s+(?:a\\s+|the\\s+)?(?:${item})\\b`, 'i').test(text) ||
+          new RegExp(`\\b(?:${item})\\s+(?:is\\s+)?not\\s+(?:required|needed)\\b`, 'i').test(text);
+        const addReq = (item: string, note: string) => {
+          if (!negated(item) && req(item) && !notes.includes(note)) notes.push(note);
+        };
+        if (!negated('full\\s+tarp') && (req('full\\s+tarp') || /\bfull\s+tarp\b/i.test(text))) {
+          notes.push('Tarp: full tarp required');
+        } else {
+          addReq('tarps?', 'Tarp: required');
+        }
+        addReq('chains?', 'Securement: chains required');
+        addReq('binders?', 'Securement: binders required');
+        addReq('straps?', 'Securement: straps required');
+        addReq('edge\\s+protectors?', 'Securement: edge protectors required');
+        addReq('coil\\s+racks?', 'Securement: coil racks required');
+        addReq('cradles?', 'Securement: cradles required');
+        addReq('dunnage', 'Securement: dunnage required');
+        addReq('load\\s+(?:locks?|bars?)', 'Securement: load locks required');
+        addReq('e-?track', 'Securement: e-track required');
+        addReq('hard\\s*hat', 'PPE: hard hat required');
+        addReq('steel[- ]toe(?:\\s+(?:boots?|shoes?))?', 'PPE: steel toe boots required');
+        addReq('(?:safety|hi[- ]?vis|reflective)\\s+vest', 'PPE: safety vest required');
+        addReq('safety\\s+(?:glasses|goggles)', 'PPE: safety glasses required');
+        addReq('gloves?', 'PPE: gloves required');
+        if (/\bno\s+side\s+kit\b|\bside\s+kit\s+(?:is\s+)?not\s+allowed\b/i.test(text)) {
+          notes.push('Side kit: not allowed (no side kit)');
+        } else {
+          addReq('side\\s+kit', 'Side kit: required');
+        }
+        if (
+          /\b(?:cannot|can'?t|must\s+not|do\s+not|don'?t|never)\s+arrive\s+with\s+a\s+wet\s+deck\b|\bno\s+wet\s+deck\b|\bdeck\s+must\s+be\s+dry\b|\bdry\s+deck\s+(?:is\s+)?required\b/i.test(text)
+        ) {
+          notes.push('Deck: must be dry — no wet deck');
+        }
+        if (/\btrailer\s+must\s+be\s+(?:clean|dry|swept)\b|\bclean,?\s+dry\s+trailer\b|\bswept\s+(?:out\s+)?trailer\b/i.test(text)) {
+          notes.push('Trailer: must be clean/dry');
+        }
+        if (/\bwashout\s+(?:is\s+)?required\b|\brequires?\s+(?:a\s+)?washout\b|\bwashout\s+receipt\b/i.test(text)) {
+          notes.push('Trailer: washout required');
+        }
+        if (/\bpre-?cool(?:ed|ing)?\b/i.test(text) && !negated('pre-?cool')) {
+          notes.push('Reefer: must be precooled');
+        }
+        if (/\bpulp\s+(?:thermometer|temp(?:erature)?)\b/i.test(text)) {
+          notes.push('Reefer: pulp thermometer reading at pickup');
+        }
+        const tempCheckM = text.match(/\btemp(?:erature)?\s+checks?\s+every\s+(\d+|one|two|three|four|six|eight|twelve)\s+hours?\b/i);
+        if (tempCheckM) notes.push(`Reefer: temperature checks every ${tempCheckM[1].toLowerCase()} hours`);
+        if (/\blive\s+load\b/i.test(text)) notes.push('Loading: live load');
+        if (/\blive\s+unload\b/i.test(text)) notes.push('Loading: live unload');
+        if (/\bstrict\s+appointment\b|\bhard\s+appointment\b|\bappointment\s+required\b/i.test(text)) {
+          notes.push('Appointment: strict appointment required');
+        } else if (/\bfcfs\b|\bfirst\s+come,?\s+first\s+served\b/i.test(text)) {
+          notes.push('Appointment: FCFS (first come, first served)');
+        }
+        const callBeforeM = text.match(
+          /\bcall\s+(?:the\s+)?(receiver|broker|shipper|consignee)\s+(one|two|thirty|sixty|\d+)\s+(hours?|minutes?)\s+before\s+arrival\b/i
+        );
+        if (callBeforeM && !/shipper/i.test(callBeforeM[1])) {
+          notes.push(`Call ${callBeforeM[1].toLowerCase()} ${callBeforeM[2].toLowerCase()} ${callBeforeM[3].toLowerCase()} before arrival`);
+        }
+      }
       const tarpPayM = text.match(/\btarp\s+(?:pay|fee|money)\b[^.!?\n]{0,24}?\b(\d{2,4}|one\s+hundred|hundred|fifty|seventy[- ]five|one\s+fifty|two\s+fifty)\b/i);
       if (tarpPayM) { const v = /^\d+$/.test(tarpPayM[1]) ? Number(tarpPayM[1]) : parseSpokenEnglishNumber(tarpPayM[1]); if (v) notes.push(`Tarp pay: $${v} flat`); }
       const heightM = text.match(/\b(?:machine|load|cargo|freight|it)\s+is\s+(\d{1,2}|eight|nine|ten|eleven|twelve|thirteen|fourteen)\s*(?:feet|foot|ft)\s+tall\b/i);
