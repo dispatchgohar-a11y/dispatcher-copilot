@@ -556,7 +556,7 @@ export function parseSpokenPerMile(text: string): number | null {
 // have innocent meanings (lumber commodity, pay attention), so they only
 // count as accessorials with fee/amount/terms context in the same clause.
 const ACCESSORIAL_CLAUSE_STOP =
-  '(?=,?\\s*\\b(?:detention|attention|tension|lumper|lumber|tonu|tow new|truck order not used|layover)\\b|(?<![0-9])[.!?;](?![0-9])|\\n|$)';
+  '(?=,?\\s*\\b(?:detention|attention|tension|lumper|lumber|tonu|tow new|truck order not used|layover)\\b|[.!?;](?![0-9])|\\n|$)';
 
 function accessorialClauseAfter(text: string, termEnd: number): string {
   const rest = text.slice(termEnd);
@@ -1440,6 +1440,8 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
     let digitVal: number | null = null;
     for (const d of seg.matchAll(/\$?\s*(\d{2,4})/g)) {
       const n = Number(d[1]);
+      const beforeAmt = seg.slice(Math.max(0,(d.index??0)-16), d.index??0);
+      if (/\b(?:not|never|no longer)\s*\$?\s*$/i.test(beforeAmt)) continue;
       if (n >= min && n <= max) digitVal = n;
     }
     if (digitVal !== null) return digitVal;
@@ -1594,7 +1596,9 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
         ? clause.replace(/\b(?:out\s+of|included\s+in)\b[^.!?]*$/i, ' ')
         : clause;
       const amt = parseRateAmt(amtClause, 20, 800);
-      if (onDriver) {
+      if (isNonePaid(before, clause) && !amt) {
+        best = 'Lumper: None — no lumper fee';
+      } else if (onDriver) {
         best = includedInRate
           ? 'Lumper: Included in rate — on driver, not reimbursed'
           : amt ? `Lumper: $${amt} on driver — not reimbursed` : 'Lumper: On driver — not reimbursed';
@@ -1623,7 +1627,7 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
       // Percent-of-rate TONU is a percent, never a $50 flat amount.
       const pct = clause.match(/\b(\d{1,3})\s*(?:percent|%|per\s+cent)\b/i) ||
         clause.match(/\b(fifty|forty|twenty[- ]five|seventy[- ]five|one\s+hundred|hundred)\s+(?:percent|per\s+cent)\b/i);
-      if (pct) {
+      if (pct && !/\bquick\s*pay\b/i.test(clause)) {
         const words: Record<string, number> = { fifty: 50, forty: 40, 'twenty five': 25, 'twenty-five': 25, 'seventy five': 75, 'seventy-five': 75, 'one hundred': 100, hundred: 100 };
         const v = /^\d+$/.test(pct[1]) ? Number(pct[1]) : words[pct[1].toLowerCase()];
         if (v) { best = `TONU: ${v}% of rate`; continue; }
@@ -2657,12 +2661,12 @@ export class EntityExtractor {
       ),
     ];
     for (const dhRe of dhPatterns) {
-      const dhMatch = text.match(dhRe);
+      const dhMatches=[...text.matchAll(new RegExp(dhRe.source,'gi'))];
+      const dhMatch = dhMatches[dhMatches.length-1];
       if (dhMatch) {
         const dhVal = parseMilesToken(dhMatch[1]);
         if (dhVal !== null && dhVal <= 1500) {
-          out.deadhead_miles = dhVal;
-          break;
+          out.deadhead_miles = dhVal; // last correction wins
         }
       }
     }
@@ -2695,9 +2699,8 @@ export class EntityExtractor {
         continue;
       }
       if (isNegatedLimitContext(text.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0))) continue;
-      out.loaded_miles = val;
+      out.loaded_miles = val; // last correction wins
       loadedFromDigits = true;
-      break;
     }
     if (!loadedFromDigits) {
       const milesDigitAfter = text.match(/\bmiles\s+(?:are|is)?\s*(?:about|around|roughly|approximately)?\s*(\d{1,3}(?:,\d{3})+|\d{2,4})\b/i);
@@ -2717,10 +2720,12 @@ export class EntityExtractor {
         const beforeSlice = text.slice(Math.max(0, idx - 60), idx);
         const afterSlice = text.slice(idx + 5, idx + 55);
         const afterPref =
-          afterSlice.match(/^\s*(?:(?:are|is|will be|runs?|of|at|:|=)\s*(?:about|around|roughly|approx(?:imately)?)?|(?:about|around|roughly|approx(?:imately)?)\s+)([^,;.!?\n$]+?)(?=\s+(?:pay|paying|pays|for|dollars|bucks)\b|[.;!?\n,]|$)/i)?.[1] || '';
+          afterSlice.match(/^\s*(?:(?:are|is|will be|runs?|of|at|:|=)\s*(?:about|around|roughly|approx(?:imately)?)?|(?:about|around|roughly|approx(?:imately)?)\s+)?([^,;.!?\n$]+?)(?=\s+(?:pay|paying|pays|for|dollars|bucks|same\s+money)\b|[.;!?\n,]|$)/i)?.[1] || '';
         const spokenBefore = extractSpokenNumberNear(beforeSlice, 5, 4500);
-        const spokenAfter =
-          afterPref && !/\b(?:dollars|bucks)\b|\$/i.test(afterPref)
+        const shorthand = afterPref.match(/^\s*(one|two|three|four|five|six|seven|eight|nine)\s+(ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:\s+(five))?\b/i);
+        const spokenAfter = shorthand
+          ? (ONES[shorthand[1].toLowerCase()]||0)*100 + (parseSpokenEnglishNumber(shorthand[2])||0) + (shorthand[3]?5:0)
+          : afterPref && !/\b(?:dollars|bucks)\b|\$/i.test(afterPref)
             ? extractSpokenNumberNear(afterPref, 50, 4500)
             : null;
         if (isDeadheadContext(idx)) {
@@ -3050,6 +3055,8 @@ export class EntityExtractor {
     if (multiSecondIdx > 0) out.multi_load = true;
     const rateText = multiSecondIdx > 0 ? text.slice(0, multiSecondIdx) : text;
     const textWithoutAccessorialAmounts = rateText
+      .replace(/\b(?:cargo(?:\s+value|\s+insurance|\s+coverage)?|insurance|auto\s+liability|liability|coverage|insured\s+for|value\s+is)\b[^.!?\n]{0,40}?\$\s*[\d,]+/gi, ' ')
+      .replace(/\$\s*[\d,]+\s*(?:cargo|insurance|auto\s+liability|liability|coverage)\b/gi, ' ')
       .replace(/\b(?:lumper|lumber|detention|attention|tonu|layover)(?:\s+\w+){0,3}\s*(?:is|of|at)?\s*\$?(?:\d{2,4}|one\s+fifty|two\s+fifty|forty|fifty|sixty|seventy|seventy[- ]five|eighty|ninety|hundred|one\s+hundred|two\s+hundred)\b/gi, '')
       // Detention cap ceiling ("capped at $120 total") is not the rate.
       .replace(/\b(?:capped\s+at|cap\s+of)\s*\$?\s*\d[\d,]*\s*(?:total)?\b/gi, ' ')
@@ -3527,6 +3534,12 @@ export class EntityExtractor {
     // never 2. Equipment-noun counts belong to equipment_list.
     const fleetDigitMatch = text.match(/\b(?:i\s+own|own|i\s+(?:run|have|got)|running|we\s+(?:own|run|ran|operate|have)(?:\s+got)?|we'?ve\s+got|got)\s+(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|a\s+couple(?:\s+of)?|couple(?:\s+of)?|half\s+a\s+dozen|a\s+dozen|dozen|both)\s+(?:trucks?|units?|power\s+units?)\b/i) ||
       text.match(/\b(both)\s+(?:trucks?|units?)\s+(?:are|is)\b/i);
+    const fleetAllMatch = !fleetDigitMatch && text.match(/\b(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+trucks?\s+all\s+(?:flatbeds?|reefers?|dry\s+vans?|step\s+decks?|conestogas?|hotshots?)\b/i);
+    if (fleetAllMatch) {
+      const tok = fleetAllMatch[1].toLowerCase();
+      const count = /^\d+$/.test(tok) ? Number(tok) : ONES[tok];
+      if (count) { out.carrier_trucks_count = count; out.carrier_trucks_explicit = true; out.call_mode_hint = 'CARRIER_SALES'; }
+    }
     if (fleetDigitMatch) {
       const tok = fleetDigitMatch[1].toLowerCase().replace(/\s+/g, ' ');
       const count = /^\d+$/.test(tok) ? Number(tok)
@@ -4012,21 +4025,23 @@ export class EntityExtractor {
       !/\b(?:rejected|refused)\b/i.test(text);
     if (isHypotheticalOrPastScreening || normalUpdate) {
       // Carrier screening hypothetical / normal update ("Last month my reefer broke down — what would you have done?") must NEVER trigger active EMERGENCY/PROBLEM mode
-    } else if (!nearMissOnly && !noCollision && !policeReportQuestion && /\b(accident|crash(?:ed)?|wreck|rear[- ]ended|got\s+hit|hit\s+(?:a|by|from\s+behind)|roll(?:ed)?\s*over|collision|911|ambulance|police\s+(?:report|called|are\s+here|on\s+(?:the\s+)?scene))\b/i.test(text)) {
+    } else if (/\b(stolen|cargo\s+theft|seal\s+(?:was\s+|is\s+)?(?:broken|missing|cut)|cargo\s+(?:is\s+)?missing|trailer\s+(?:was\s+)?(?:stolen|opened|broken\s+into)|lock\s+cut)\b/i.test(text)) {
+      out.emergency_kind = 'THEFT_SEAL';
+    } else if (!nearMissOnly && !noCollision && !policeReportQuestion && /\b(accident|crash(?:ed)?|wreck|rear[- ]ended|got\s+hit|hit\s+(?:a|by|from\s+behind)|roll(?:ed)?\s*over|collision|911|ambulance)\b/i.test(text) && !/\b(?:stuck\s+in\s+traffic|traffic|shut\s+down\s+after\s+a\s+crash|road\s+(?:is\s+)?closed)\b[^.!?]{0,80}\bcrash\b|\bcrash\b[^.!?]{0,80}\b(?:traffic|shut\s+down|closed)\b/i.test(text)) {
       out.emergency_kind = 'ACCIDENT';
     } else if (/\b(stolen|cargo\s+theft|seal\s+(?:was\s+|is\s+)?(?:broken|missing|cut)|cargo\s+(?:is\s+)?missing|trailer\s+was\s+opened|trailer\s+broken\s+into|lock\s+cut)\b/i.test(text)) {
       out.emergency_kind = 'THEFT_SEAL';
     } else if (reeferSpoilage) {
       out.emergency_kind = 'REEFER_FAILURE';
-    } else if (!conditionalRejection && /\b(receiver\s+(?:rejected|refused)|(?:load|freight|pallets?)\s+(?:rejected|refused)|rejected\s+(?:at|the)\s+(?:receiver|dock)|dock\s+turned\s+(?:the\s+driver|us|him|her)\s+away|turned\s+away\s+at\s+(?:the\s+)?(?:dock|receiver|gate)|seal\s+(?:number\s+)?(?:mismatch|does\s+not\s+match|doesn'?t\s+match|is\s+wrong)|\bos&?d\b|damage\s+on\s+delivery)\b/i.test(text)) {
+    } else if (!conditionalRejection && /\b(receiver\s+(?:rejected|refused)|(?:load|freight|pallets?)\s+(?:rejected|refused)|rejected\s+(?:at|the)\s+(?:receiver|dock|whole\s+load|load)|rejected\s+the\s+whole\s+load|wet\s+boxes|soaked|roof\s+leak|cargo\s+damage|damaged\s+(?:boxes|cases|cargo)|dock\s+turned\s+(?:the\s+driver|us|him|her)\s+away|turned\s+away\s+at\s+(?:the\s+)?(?:dock|receiver|gate)|seal\s+(?:number\s+)?(?:mismatch|does\s+not\s+match|doesn'?t\s+match|is\s+wrong)|\bos&?d\b|damage\s+on\s+delivery)\b/i.test(text)) {
       out.emergency_kind = 'RECEIVER_REJECTION';
     } else if (/\b(shipper\b[^.\n]{0,20}\b(?:closed|locked)|nobody\s+(?:at|here)|gate\s+(?:is\s+)?locked|load\s+(?:is\s+)?(?:cancelled|canceled|already\s+(?:gone|covered|picked\s+up))|no\s+load\s+ready)\b/i.test(text)) {
       out.emergency_kind = 'SHIPPER_CLOSED_TONU';
-    } else if (/\b(impound(?:ed)?|towed|tow\s+truck|booted)\b/i.test(text)) {
+    } else if (/\b(impound(?:ed)?|booted|towed\s+(?:away|to)|tow\s+yard)\b/i.test(text)) {
       out.emergency_kind = 'IMPOUNDED_TOWED';
     } else if (/\b(driver\s+(?:is\s+|was\s+)?(?:in\s+(?:the\s+)?hospital|sick|ill|injured|medical\s+emergency|passed\s+out)|heart\s+attack|paramedics)\b/i.test(text)) {
       out.emergency_kind = 'MEDICAL';
-    } else if (/\b(interstate\s+closed|highway\s+closed|road\s+closure|blizzard|tornado|hurricane|flood(?:ed)?\s+(?:road|highway)|chain\s+law\s+shutdown)\b/i.test(text)) {
+    } else if (/\b(interstate\s+closed|highway\s+closed|road\s+(?:closure|closed)|i-\d+\s+is\s+closed|blowing\s+snow|blizzard|tornado|hurricane|flood(?:ed)?\s+(?:road|highway)|chain\s+law\s+shutdown)\b/i.test(text)) {
       out.emergency_kind = 'SEVERE_WEATHER';
     } else if (/\b(hazmat\s+(?:spill|leak|emergency|incident|accident)|fuel\s+spill|chemical\s+leak|leaking\s+drums?)\b/i.test(text)) {
       out.emergency_kind = 'HAZMAT';

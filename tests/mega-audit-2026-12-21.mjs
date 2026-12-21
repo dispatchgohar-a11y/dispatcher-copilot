@@ -1,0 +1,53 @@
+// Mega audit regression 2026-12-21: broker/carrier/problem unseen classes.
+// Simulation only, not live proof. Groq off, temp data.
+import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
+const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'mega-'));fs.cpSync(new URL('../data-defaults',import.meta.url),tmp,{recursive:true});process.env.DISPATCHER_DATA_DIR=tmp;
+const {CallSessionEngine}=await import('../server/dist/state-machine.js');
+const {ConfigStore}=await import('../server/dist/config-store.js');
+const {GroqClient}=await import('../server/dist/groq-client.js');
+const store=new ConfigStore();const NOW=new Date('2026-12-21T14:00:00Z');
+let checks=0,fails=[];
+const ck=(n,l,c,d='')=>{checks++;if(!c)fails.push(`${n}: ${l} ${d}`)};
+async function run(name,mode,turns,asserts){const e=new CallSessionEngine(store,new GroqClient(''),'mega-'+name,mode,NOW);e.setOfflineStatus(true,'t');const says=[e.startCall()?.say_this||''];for(const t of turns){const d=await e.handleFinalTurn(t,Date.now());if(d?.say_this)says.push(d.say_this)}const r=e.finalizeReport();const joined=says.join(' | ');
+ ck(name,'no mangled repeat prefix',!/same point from my side|Just to be clear on that: got it/i.test(joined),joined);
+ ck(name,'no guarantee promise',!/cannot best effort/i.test(joined),joined);
+ if(asserts)asserts(r,says,joined);console.log(`== ${name} ${r.outcome} ${r.origin}->${r.destination} mi=${r.loaded_miles} init=${r.rate_offered_initial} agreed=${r.rate_agreed} equip=${r.equipment} notes=${JSON.stringify(r.detention_lumper_tonu_notes)}`);return r}
+const has=(n,l,a,sub)=>ck(n,l,String(a||'').toLowerCase().includes(sub.toLowerCase()),`got=${JSON.stringify(a)} want~${sub}`);
+// BROKER
+await run('dead-miami','BROKER',["Dry van, Atlanta Georgia to Miami Florida, 660 miles, $5,000 all in, pickup tomorrow 8 AM Eastern."],(r,s,j)=>{ck('dead-miami','no refuse',!/can't cover it at that rate/i.test(j),j)});
+await run('cargo-rate','BROKER',["Dry van, Dallas Texas to Houston Texas, 240 miles, $950 all in, pickup tomorrow 9 AM Central. Cargo value is $250,000 electronics."],r=>ck('cargo-rate','init 950',r.rate_offered_initial===950,r.rate_offered_initial));
+await run('insurance-rate','BROKER',["Dry van Dallas Texas to Houston Texas 240 miles $950 all in pickup tomorrow 9 AM Central. We need $1,000,000 auto liability and $100,000 cargo."],r=>ck('insurance-rate','init 950',r.rate_offered_initial===950,r.rate_offered_initial));
+await run('counter-accept','BROKER',["Dry van, Atlanta Georgia to Nashville Tennessee, 250 miles, $800 all in, pickup tomorrow 8 AM eastern.","Fine, I can do your number. Booked at your counter if paperwork clean."],r=>ck('counter-accept','agreed 1040',r.rate_agreed===1040,r.rate_agreed));
+await run('halfway','BROKER',["Dry van, Atlanta Georgia to Nashville Tennessee, 250 miles, $800 all in, pickup tomorrow 8 AM eastern.","Let's meet halfway between your counter and my $800, booked at the halfway number if paperwork clean."],r=>ck('halfway','agreed ~920',r.rate_agreed>=900&&r.rate_agreed<=940,r.rate_agreed));
+await run('fuel-correction','BROKER',["Dry van Dallas Texas to Little Rock Arkansas, 320 miles, $1,050 linehaul plus $150 fuel, pickup tomorrow 8 AM central.","Correction, fuel is $250 not $150, so total changes. Booked at the new total if paperwork clean."],r=>ck('fuel-correction','agreed 1300',r.rate_agreed===1300,r.rate_agreed));
+await run('payment-terms','BROKER',["Dry van Dallas Texas to Houston Texas 240 miles $950 all in pickup tomorrow 9 AM central detention $60 an hour lumper $85 tonu $150.","Our terms are net 30, quick pay 2 percent in two days. Does that work?"],(r,s,j)=>{ck('payment-terms','no accept 950',!/Yes, \$950 works/i.test(j),j);has('payment-terms','tonu 150',JSON.stringify(r.detention_lumper_tonu_notes),'TONU: $150');ck('payment-terms','tonu not pct',!/TONU: 2%/i.test(JSON.stringify(r.detention_lumper_tonu_notes)),JSON.stringify(r.detention_lumper_tonu_notes))});
+await run('covered','BROKER',["Dry van Dallas Texas to Houston Texas 240 miles $950 all in pickup tomorrow 9 AM central.","Sorry, load just got covered by another carrier."],(r,s,j)=>has('covered','keep number',j,'keep my number'));
+await run('guarantee-q','BROKER',["Dry van Dallas Texas to Houston Texas 240 miles $950 all in pickup tomorrow 9 AM central.","Can you guarantee the truck will be there at 9 and deliver on time?"],(r,s,j)=>has('guarantee-q','cannot guarantee',j,'cannot guarantee'));
+await run('double-broker-q','BROKER',["Dry van Dallas Texas to Houston Texas 240 miles $950 all in pickup tomorrow 9 AM central.","Are you the carrier or a broker double brokering this?"],(r,s,j)=>has('double-broker-q','dispatcher',j,'dispatcher for the carrier'));
+await run('lumper-correction','BROKER',["Dry van Dallas Texas to Houston Texas 240 miles $950 all in pickup tomorrow 9 AM central lumper $85.","Correction, lumper is $65 not $85."],r=>has('lumper-correction','65',JSON.stringify(r.detention_lumper_tonu_notes),'$65'));
+await run('buffalo','BROKER',["Tom Reed, Reed Transport. Dry van Erie Pennsylvania to Buffalo New York, ninety miles, six fifty all in, pickup tomorrow seven AM eastern."],r=>has('buffalo','dest Buffalo',r.destination,'Buffalo'));
+await run('miles-correction','BROKER',["Dana Cole, Cole Freight. Reefer Yakima Washington to Boise Idaho, four hundred miles, sixteen hundred all in, pickup Friday five AM pacific.","Correction pickup Wapato Washington, delivery Nampa Idaho, miles four twenty, same money."],r=>ck('miles-correction','420',r.loaded_miles===420,r.loaded_miles));
+await run('good-rate-outcome','BROKER',["Dry van Chicago Illinois to St Louis Missouri, 300 miles, $1,850 all in, pickup tomorrow 8 AM central."],r=>ck('good-rate-outcome','not walked',r.outcome!=='WALKED_AWAY',r.outcome));
+// CARRIER
+await run('discount-deal','CARRIER_SALES',["This is Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans.","Two fifty is steep. Do it for one fifty a week and we have a deal."],(r,s,j)=>{ck('discount-deal','not booked',r.outcome!=='BOOKED',r.outcome);has('discount-deal','hold 250',j,'$250')});
+await run('written-guarantee','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans.","Guarantee me five loads a week in writing and I'll sign today."],(r,s,j)=>{ck('written-guarantee','not sendinfo booked',r.outcome!=='BOOKED',r.outcome);has('written-guarantee','cannot guarantee',j,'cannot guarantee')});
+await run('min-rate','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans. Drivers need home every Friday, no California, and nothing under two seventy five a mile all in."],(r,s,j)=>ck('min-rate','no broker counter',!/best all-in rate your customer/i.test(j),j));
+await run('fee-pakistan','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans.","What do you charge, and where are you based?"],(r,s,j)=>{has('fee-pakistan','250',j,'$250');has('fee-pakistan','pakistan',j,'Pakistan')});
+await run('card-refuse','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans.","Want my card number now to get started?"],(r,s,j)=>has('card-refuse','do not share',j,'do not share'));
+await run('identity-listening','CARRIER_SALES',["I'm listening."],r=>ck('identity-listening','no invented owner',!r.carrier_report?.owner_name||r.carrier_report.owner_name!=='Listening',JSON.stringify(r.carrier_report)));
+await run('fleet-running','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas. We have six trucks, all dry vans.","Actually scratch that, two are parked for good, so four trucks are running."],r=>ck('fleet-running','4',r.carrier_report?.trucks===4,JSON.stringify(r.carrier_report)));
+await run('next-month','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans.","Not now, try me again next month when our contract ends."],r=>has('next-month','next month',r.next_action,'next month'));
+await run('email-only','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans.","Email me the info, but do not call me again."],r=>ck('email-only','send_info',r.outcome==='SEND_INFO',r.outcome));
+await run('callback-change','CARRIER_SALES',["Sam Ortiz, Ortiz Trucking, Dallas Texas, two dry vans.","Call me Monday morning.","Actually make it Wednesday afternoon instead."],r=>has('callback-change','wednesday',r.next_action,'wednesday'));
+// PROBLEM
+await run('fee-in-problem','PROBLEM',["Driver broke down near Joplin Missouri, load 11993, delivery tomorrow Dallas, mechanic coming.","By the way how much do you charge per week and is the first load free?"],r=>ck('fee-in-problem','problem report exists',Boolean(r.problem_report),r.outcome));
+await run('traffic-crash','PROBLEM',["Load 90210 will be late, I-285 in Atlanta Georgia is shut down after a crash, driver is stuck in traffic."],r=>ck('traffic-crash','not accident',r.outcome!=='ACCIDENT_INCIDENT',r.outcome));
+await run('tow-coming','PROBLEM',["Driver broke down near Rolla Missouri exit 184, load 555, delivery tomorrow St Louis.","Tow truck is 45 minutes away, delivery will be late by about three hours."],r=>ck('tow-coming','not impounded',r.outcome!=='ABANDONED_TOWED',r.outcome));
+await run('rejection','PROBLEM',["Receiver in Columbus Ohio rejected the whole load 95812, says produce is too warm, pulp temp 47 degrees."],r=>ck('rejection','load rejected',r.outcome==='LOAD_REJECTED',r.outcome));
+await run('weather','PROBLEM',["I-80 is closed in Wyoming for blowing snow, load 71509, driver is parked safely in Rawlins Wyoming."],r=>ck('weather','weather hold',r.outcome==='SEVERE_WEATHER_HOLD',r.outcome));
+await run('theft-police','PROBLEM',["Trailer stolen overnight in Memphis Tennessee, load 777, sealed electronics, driver safe.","Police report number is 26-1184, broker and insurance need written notice today."],r=>{ck('theft-police','theft',r.outcome==='CARGO_THEFT_HOLD',r.outcome);has('theft-police','police note',JSON.stringify(r.detention_lumper_tonu_notes),'26-1184')});
+await run('mechanic-eta','PROBLEM',["Driver broke down near Joplin Missouri load 111 delivery tomorrow Dallas.","Mechanic says two hours to get there, nobody hurt."],r=>has('mechanic-eta','eta note',JSON.stringify(r.detention_lumper_tonu_notes),'Repair ETA'));
+await run('hotel-q','PROBLEM',["Driver broke down near Joplin Missouri load 111 delivery tomorrow Dallas, parked safely.","Should the driver stay with the truck or get a hotel tonight?"],(r,s,j)=>has('hotel-q','hotel answer',j,'hotel'));
+console.log(`\n==== MEGA CHECKS ${checks} FAILURES ${fails.length}`);
+for(const f of fails)console.log('FAIL',f);
+process.exit(fails.length?1:0);

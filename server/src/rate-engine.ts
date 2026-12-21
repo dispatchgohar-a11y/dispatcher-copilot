@@ -514,7 +514,7 @@ export function extractQuotedAmounts(text: string): QuotedAmount[] {
     if (Number.isFinite(value) && value > 0) cands.push({ value, index, end, raw, kind, priority });
   };
   const perMileTail = /^\s*(?:\/\s*mi\b|\/\s*mile\b|per\s+(?:loaded\s+)?mile\b|a\s+mile\b)/i;
-  const nonRateTail = /^\s*(?:miles?\b|mi\b|pounds?\b|lbs?\b|kg\b|am\b|pm\b|o'clock|hours?\b|days?\b|trucks?\b|stops?\b|%|percent\b|exit\b)/i;
+  const nonRateTail = /^\s*(?:(?:empty|exit|loaded|deadhead)\s+)?(?:miles?\b|mi\b|pounds?\b|lbs?\b|kg\b|am\b|pm\b|o'clock|hours?\b|days?\b|trucks?\b|stops?\b|%|percent\b|exit\b)/i;
   const nonRateHead = /(?:\bmc|\bdot|\btruck|\bload|\bexit|\bhighway|\bi-|\broute|#|\bweight|\bphone)\s*(?:number|#)?\s*$/i;
 
   // $ amounts, optional k/grand/thousand/million, optional per-mile tail.
