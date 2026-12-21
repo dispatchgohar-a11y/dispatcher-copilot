@@ -2672,6 +2672,13 @@ await run('t45c-chains-positive','BROKER',[
 });
 
 
+await run('t45d-booked-at-shorthand','BROKER',[
+ "This is Claire Bennett with Bennett Cold Chain out of Boise, Idaho. Reefer Salt Lake City, Utah to Reno, Nevada, four hundred ninety miles, paying sixteen fifty all in. Pickup tomorrow at nine AM mountain, delivery Wednesday by six AM Pacific.",
+ "Booked at twenty three fifty. Send the setup packet today."],(r,says)=>{
+  eq('t45d','booked shorthand agreed',r.rate_agreed,2350);
+  check('t45d','no military time rate',!/11:50/.test(says.join(' ')),says.join(' | '));
+});
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

@@ -1364,6 +1364,10 @@ export function normalizeSpokenTimes(text: string): string {
         /^\s*(?:hours?|central|eastern|pacific|mountain|ct|et|pt|mt|pickup|delivery)\b/i.test(after);
       if (!timeCue) return m;
       if (/^\s*(?:dollars?|bucks|pounds?|lbs?|miles?)\b/i.test(after)) return m;
+      // Money context wins over bare "at": "booked at twenty three
+      // fifty" is $2,350, never 11:50 PM (audit after Test 45).
+      if (/\b(?:booked|deal|agreed|confirmed|rate|offer)\s+(?:at\s+)?$/i.test(before) || /\b(?:paying|pays|all[- ]in|total)\s+$/i.test(before) ||
+          /^\s*(?:all[- ]in|total|flat|dollars?|bucks)\b/i.test(after)) return m;
       const h = MIL_HOURS[String(hr).toLowerCase().replace(/-/g, ' ')];
       if (!h) return m;
       const min = String(minW).toLowerCase() === 'hundred' ? 0 : minVal(String(minW));
@@ -2930,7 +2934,9 @@ export class EntityExtractor {
           new RegExp(`\\b(?:${item})${cueAfter}`, 'i').test(text);
         const negated = (item: string): boolean =>
           new RegExp(`\\b(?:no|not|never|without)\\s+(?:a\\s+|the\\s+)?(?:${item})\\b`, 'i').test(text) ||
-          new RegExp(`\\b(?:${item})\\s+(?:is\\s+)?not\\s+(?:required|needed)\\b`, 'i').test(text);
+          new RegExp(`\\b(?:${item})\\s+(?:is\\s+)?not\\s+(?:required|needed)\\b`, 'i').test(text) ||
+          new RegExp(`\\b(?:don'?t|do not|doesn'?t|no)\\s+need\\s+(?:for\\s+)?(?:${item})\\b`, 'i').test(text) ||
+          new RegExp(`\\bcold\\s+(?:${item})\\b`, 'i').test(text);
         const addReq = (item: string, note: string) => {
           if (!negated(item) && req(item) && !notes.includes(note)) notes.push(note);
         };
@@ -3213,7 +3219,7 @@ export class EntityExtractor {
     }
 
     const hasRateContext =
-      /\$|\b(?:pays?|paying|pay|rate|offer(?:ing)?|best|firm|meet|make\s+it|make\s+that|now\s+it(?:'s|\s+is)|it'?s\s+(?:at|actually)?|go\s+with|go\s+(?:up\s+)?to|stretch(?:\s+to)?|come\s+up(?:\s+to)?|bump(?:\s+it)?(?:\s+to)?|how\s+about|what\s+about|dollars|bucks|grand|linehaul|all[- ]in|hundred|thousand|deal|do it|you got it|works|fine|alright|ok|okay|sounds good|book(?: it)?|lock(?: it)?|approved|take it)\b/i.test(
+      /\$|\b(?:pays?|paying|pay|rate|offer(?:ing)?|best|firm|meet|make\s+it|make\s+that|now\s+it(?:'s|\s+is)|it'?s\s+(?:at|actually)?|go\s+with|go\s+(?:up\s+)?to|stretch(?:\s+to)?|come\s+up(?:\s+to)?|bump(?:\s+it)?(?:\s+to)?|how\s+about|what\s+about|dollars|bucks|grand|linehaul|all[- ]in|hundred|thousand|deal|booked|agreed|confirmed|do it|you got it|works|fine|alright|ok|okay|sounds good|book(?: it)?|lock(?: it)?|approved|take it)\b/i.test(
         textWithoutAccessorialAmounts
       ) ||
       /^(?:[a-z]+\s+){1,3}(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:\s+five)?\??$/i.test(
