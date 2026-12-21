@@ -88,7 +88,7 @@ export const BASE_KEYTERMS: string[] = [
   'Tennessee',
   'TQL',
   'Coyote',
-  'Landstar',
+  'Landstar','brakes locked','air pressure','air leak','loose chain','tarp strap','crane fee','storage fee','state trooper','steel pipe','mile marker','breakdown coverage',
 ];
 
 export interface FluxThresholds {
@@ -96,8 +96,8 @@ export interface FluxThresholds {
   eot_timeout_ms: number;
 }
 
-const DG_CONNECT_TIMEOUT_MS = 6000;
-const DG_HALF_OPEN_MS = 12000;
+const DG_CONNECT_TIMEOUT_MS = 3500;
+const DG_HALF_OPEN_MS = 7000;
 const STALE_AUDIO_MS = 45000; // keep speech through a reconnect; losing carrier/broker turns is worse than late transcription
 
 export class DeepgramStreamClient {
@@ -195,7 +195,8 @@ export class DeepgramStreamClient {
     for (const kt of this.buildKeyterms()) {
       params.append('keyterm', kt);
     }
-    return `${activeBase}?${params.toString()}`;
+    const novaBase = activeBase.includes('/v2/listen') ? activeBase.replace('/v2/listen', '/v1/listen') : activeBase;
+    return `${novaBase}?${params.toString()}`;
   }
 
   private clearConnectTimer(): void {
@@ -274,6 +275,7 @@ export class DeepgramStreamClient {
         if (!isCurrent() || openedOnce) return;
         settled = true;
         logServerEvent('DEEPGRAM_CONNECT_TIMEOUT', `No open within ${DG_CONNECT_TIMEOUT_MS}ms`, true);
+        if (!openedOnce && this.baseWsUrl.includes('api.eu.deepgram.com')) this.useUsFallbackHost = !this.useUsFallbackHost;
         this.killSocket(socket);
         this.scheduleReconnect('Deepgram connect timeout');
       }, DG_CONNECT_TIMEOUT_MS);
@@ -499,7 +501,7 @@ export class DeepgramStreamClient {
         this.killSocket(socket);
         const msg = `Deepgram HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim();
         logServerEvent('DEEPGRAM_HTTP_ERROR', `${msg} (${url.split('?')[0]})`, true);
-        if (this.activeEngine === 'flux' && res.statusCode && res.statusCode >= 400) {
+        if (this.activeEngine === 'flux' && res.statusCode && [400,401,403].includes(res.statusCode)) {
           this.activeEngine = 'nova3';
         }
         this.scheduleReconnect(msg);

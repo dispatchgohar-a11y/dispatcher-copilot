@@ -325,6 +325,7 @@ export async function buildApp() {
 
     let lastAudioAt = Date.now();
     let pendingUtteranceText = '';
+    let fluxInterimText = '';
     let lastFinalEvalAt = 0;
     let lastConfiguredPatience: 'patient' | 'fast' = 'patient';
     let fluxActiveTurnIdx: number | null = null;
@@ -379,12 +380,13 @@ export async function buildApp() {
       fluxActiveTurnIdx = null;
       fluxTurnStartedAt = 0;
       fluxForcedTurnIdx = null;
-      if (pendingUtteranceText.trim().length > 0) {
-        const pending = pendingUtteranceText.trim();
-        pendingUtteranceText = '';
-        // Final fragments heard before the drop are real speech: process
-        // them instead of silently dropping or merging into new speech.
-        if (flushPending && !callEnded) void processTurn(pending, Date.now());
+      const pending = (pendingUtteranceText.trim() || fluxInterimText.trim());
+      pendingUtteranceText = '';
+      fluxInterimText = '';
+      if (pending.length > 0 && flushPending && !callEnded) {
+        // Speech heard before the drop (incl. Flux interim) is real:
+        // process it instead of silently losing the turn.
+        void processTurn(pending, Date.now());
       }
     };
 
@@ -470,6 +472,7 @@ export async function buildApp() {
             fluxTurnTimer = null;
           }
           armFluxTurnTimer();
+          if (text?.trim()) fluxInterimText = text.trim();
           if (captureMode === 'mic_fallback' && session!.isReadAloudEcho(text)) return;
           if (text && text.trim().length > 0 && socket.readyState === 1) {
             socket.send(JSON.stringify({ type: 'broker_speaking', text: text.trim() }));
@@ -478,6 +481,7 @@ export async function buildApp() {
         },
         onEndOfTurn: async ({ text, turnIndex, sequenceId, trigger, confidence, receivedAtMs }) => {
           if (!isCurrentConnection()) return;
+          fluxInterimText = '';
           fluxActiveTurnIdx = null;
           fluxTurnStartedAt = 0;
           fluxForcedTurnIdx = null;
@@ -541,6 +545,7 @@ export async function buildApp() {
                 dg.forceEndTurn();
               }
             }
+            if (typeof turnIndex === 'number' && text.trim()) fluxInterimText = text.trim();
             const combinedInterim = `${pendingUtteranceText} ${text}`.trim();
             if (socket.readyState === 1) {
               socket.send(JSON.stringify({ type: 'transcript', text: combinedInterim, is_final: false }));
@@ -648,9 +653,10 @@ export async function buildApp() {
             clearTurnTimers();
             await dg.flushActiveTurn(600);
             await settleInFlightTurns(3000);
-            if (pendingUtteranceText.trim().length > 0) {
-              const pending = pendingUtteranceText.trim();
+            if (pendingUtteranceText.trim().length > 0 || fluxInterimText.trim().length > 0) {
+              const pending = (pendingUtteranceText.trim() || fluxInterimText.trim());
               pendingUtteranceText = '';
+              fluxInterimText = '';
               await processTurn(pending, Date.now());
               await settleInFlightTurns(1000);
             }

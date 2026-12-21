@@ -2431,7 +2431,12 @@ export class CallSessionEngine {
     const falseAlarmThisTurn =
       (this.facts.call_mode === 'PROBLEM' || this.facts.call_mode === 'EMERGENCY' || this.facts.report_emergency_kind || this.facts.report_problem_kind) &&
       this.isFalseAlarmText(clean) &&
-      !/\b(?:temperature (?:is )?(?:climbing|rising)|still climbing|keeps climbing)\b/i.test(clean);
+      !/\b(?:temperature (?:is )?(?:climbing|rising)|still climbing|keeps climbing)\b/i.test(clean) &&
+      // "Nobody hit/hurt, no accident" during an ongoing breakdown is
+      // safety info, NOT a false alarm — only explicit all-clear /
+      // rolling-again language downgrades when incident context exists.
+      !(/\b(?:mechanic|storage|crane|air pressure|brakes? locked|air (?:is )?leaking|loose chain|strap cut|trooper|cannot move|can'?t move|stopped|breakdown|broke down)\b/i.test(clean) &&
+        !/\b(?:false alarm|all clear|back to normal|rolling again|back on the road|no problem after all)\b/i.test(clean));
     if (falseAlarmThisTurn) {
       this.falseAlarmResolved = true;
       this.facts.false_alarm_resolved = true;
