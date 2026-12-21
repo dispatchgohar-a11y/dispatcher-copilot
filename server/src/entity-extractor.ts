@@ -2939,7 +2939,8 @@ export class EntityExtractor {
         } else {
           addReq('tarps?', 'Tarp: required');
         }
-        addReq('chains?', 'Securement: chains required');
+        // Plural only: "Bennett Cold Chain" is a company, never securement.
+        addReq('chains', 'Securement: chains required');
         addReq('binders?', 'Securement: binders required');
         addReq('straps?', 'Securement: straps required');
         addReq('edge\\s+protectors?', 'Securement: edge protectors required');
@@ -3495,7 +3496,15 @@ export class EntityExtractor {
       out.operational_question = 'DISPATCH_IDENTITY';
     } else if (/\b(where\s+(?:is|are)\s+(?:your|the)\s+(?:truck|driver)|how\s+far\s+(?:out|away|is\s+(?:your\s+)?deadhead)|when\s+(?:is|will|does)\s+(?:your|the)\s+truck\s+(?:empty|get\s+empty|clear|ready))\b/i.test(text)) {
       out.operational_question = 'TRUCK_LOCATION';
-    } else if (/\b(swing\s+doors?|roll\s+up|air\s*ride|e-?track|load\s*locks?|straps?|chains?|binders?|tarps?|pallets?|chute|pre-?cool|continuous|wood\s+floor|minus\s*\d+|degrees?\s*(?:temp|fahrenheit|zero)?|hold\s+(?:zero|minus|temp)|what\s+(?:kind|type|size)\s+(?:of\s+)?(?:trailer|equipment))\b/i.test(text)) {
+    } else if (
+      /\b(swing\s+doors?|roll\s+up|air\s*ride|e-?track|load\s*locks?|straps?|chains?|binders?|tarps?|pallets?|chute|pre-?cool|continuous|wood\s+floor|minus\s*\d+|degrees?\s*(?:temp|fahrenheit|zero)?|hold\s+(?:zero|minus|temp)|what\s+(?:kind|type|size)\s+(?:of\s+)?(?:trailer|equipment))\b/i.test(text) &&
+      // A stated requirement ("set at minus ten continuous", "needs
+      // chains and a full tarp") is a load note, not a question to us.
+      // Only an actual ask gets the equipment-check stall (Test 45:
+      // final deal restate was answered with an equipment stall).
+      (/\?/.test(text) ||
+        /\b(?:do you have|does (?:your|the) (?:trailer|truck)|can you|is (?:your|the) trailer|what (?:kind|type|size))\b/i.test(text))
+    ) {
       out.operational_question = 'EQUIPMENT_SPECS';
     } else if (/\b(hours\s+of\s+service|\bhos\b|driver\s+clock|can\s+(?:your|the)\s+driver\s+(?:make|hit|do)|how\s+soon\s+can\s+(?:he|she|they)\s+(?:deliver|pick|get\s+there))\b/i.test(text)) {
       out.operational_question = 'APPOINTMENT_HOS';

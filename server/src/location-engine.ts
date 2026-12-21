@@ -101,6 +101,13 @@ export class LocationEngine {
         reason_ur: 'Tucson alag market hai, Phoenix se 110 mile — reload aksar Phoenix ki taraf',
       });
     }
+    // Bare satellite cities brokers actually say ("Ogden to Sparks",
+    // no state): Ogden is the Salt Lake market, Sparks is Reno.
+    // Laptop data files predate these aliases, so ensure them here.
+    for (const m of markets) {
+      if (m.id === 'slc_ut' && !m.aliases.some((a) => a.toLowerCase() === 'ogden')) m.aliases.push('ogden');
+      if (m.id === 'rno_nv' && !m.aliases.some((a) => a.toLowerCase() === 'sparks')) m.aliases.push('sparks');
+    }
     for (const m of markets) {
       for (const a of m.aliases) {
         this.sortedAliases.push({ alias: a.toLowerCase(), market: m });

@@ -2620,6 +2620,58 @@ await run('t44b-dryvan-control','BROKER',[
 });
 
 
+// Test 45: reefer, Cold Chain company (chains invented), lane restate
+// Ogden->Sparks without "correction", weight split "four hundred"
+// became $400 agreed, readback split, stall repeat x4.
+await run('t45-reefer','BROKER',[
+ "Morning. Sorry. Hold on. Somebody is knocking on my office door. This is Claire Bennett with Bennett Cold Chain out of Boise, Idaho. Who am I speaking with? And do you have a reefer near Salt Lake City today?",
+ "I have got frozen berries, Salt Lake City, Utah to Reno, Nevada. Pickup tomorrow at nine AM mountain. Delivery Wednesday by six AM Pacific, about four hundred and ninety miles. I am paying sixteen fifty all in. Load number",
+ "thirty eight thousand four hundred pounds of frozen berries. The trailer must be washed out, pre cooled, and set at minus ten degrees continuous, not start stop. Driver needs a seal and must send temperature checks every three hours.",
+ "Do not quote me the market and do not send me a rate breakdown. Sixteen fifty is my budget, my regular reefer runs this every week, and the shipper will not move a dollar. Can you cover it or not?",
+ "Okay. Eighteen fifty, but I need your MC number, cargo insurance at least one hundred thousand, reefer breakdown coverage, and the driver name and cell before I can hold it. Who do you factor with?",
+ "How old is the authority? Any out of service orders, and will the driver share live tracking and call the receiver one hour before arrival?",
+ "Fine. Two thousand fifty all in. Detention, fifty five an hour after two hours free. Lumper, ninety five at delivery, receipt required. Deal?",
+ "No. Wait. Scratch that. Detention. Detention eighty an hour after one hour free. Approval in writing before it starts. TONU, two hundred twenty five flat if the shipper cancels after dispatch.",
+ "Write it down.",
+ "Hold on. Where are you based?",
+ "you do not sound like you are in Utah. Be straight with me. United States or overseas?",
+ "Alright. Twenty three fifty all in. Ogden to Sparks. Pickup tomorrow, nine AM mountain. Delivery Wednesday, six AM Pacific. Minus ten continuous. Detention, eighty after one. Written approval.",
+ "t o n u two hundred twenty five. What email do I send the rate confirmation to?",
+ "One more change, receiver moved delivery to Wednesday, nine thirty AM Pacific, and there is a second stop in Winnemucca, Nevada before sparks for a temperature check. Weight is still thirty eight thousand",
+ "four hundred. Does your price change?",
+ "And do not discuss your dispatcher fee with my shipper. I do not care what you charge your carrier. Are we booked at twenty three fifty or not?",
+ "Send the setup packet, w nine, authority letter, and insurance certificate today. If the paperwork is clean, we are booked at twenty three fifty. Read the whole deal back to me right now. Lane, times, temperature, detention,",
+ "number and t o n u."],(r,says)=>{
+  eq('t45','origin Ogden',r.origin,'Ogden, UT'); eq('t45','dest Sparks',r.destination,'Sparks, NV');
+  eq('t45','miles',r.loaded_miles,490);
+  eq('t45','initial',r.rate_offered_initial,1650); eq('t45','agreed 2350 not 400',r.rate_agreed,2350);
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  check('t45','no chains invented',!/chains required/i.test(n),n);
+  has('t45','temp',n,'-10 continuous'); has('t45','stop',n,'Winnemucca');
+  const all=says.join(' | ');
+  has('t45','readback spoken',all,'Readback: Ogden, UT to Sparks, NV');
+  has('t45','price stays',all,'stays $2,350');
+  has('t45','written down',all,'Written down: detention $80');
+  check('t45','no $400 spoken',!/\$400\b/.test(all),all);
+  check('t45','stall not repeated',(all.match(/confirm our signed carrier authority/g)||[]).length<=1,all);
+  check('t45','no please go on readback',!/please go on/i.test(all),all);
+});
+
+// Variants: explicit rate cut still counts; flatbed chains positive.
+await run('t45b-rate-cut','BROKER',[
+ "This is Dana Cole with Cole Freight out of Dallas, Texas. Dry van Dallas, Texas to Houston, Texas, two hundred forty miles, paying twelve hundred all in. Pickup tomorrow at eight AM central.",
+ "If the paperwork is clean, we are booked at twelve hundred. Send the setup packet today.",
+ "Correction, rate is now nine hundred all in, customer cut it. Can you cover it?"],(r)=>{
+  eq('t45b','cut rate recorded',r.rate_agreed,900);
+});
+await run('t45c-chains-positive','BROKER',[
+ "This is Sam Reed with Reed Flatbed out of Tulsa, Oklahoma. Flatbed Tulsa, Oklahoma to Dallas, Texas, two hundred sixty miles, paying eleven hundred all in. Pickup tomorrow at seven AM central.",
+ "Steel plate, forty thousand pounds. It needs chains and binders, full tarp required."],(r)=>{
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  has('t45c','chains real',n,'chains required');
+});
+
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

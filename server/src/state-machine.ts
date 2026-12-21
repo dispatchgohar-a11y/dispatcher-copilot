@@ -387,6 +387,15 @@ export class CallSessionEngine {
   private detectAcceptance(text: string, ex: ExtractedEntities): 'explicit' | 'conditional' | 'negated' | 'none' {
     const t = (text || '').trim();
     if (!t) return 'none';
+    // A deal QUESTION anywhere in the turn ("Fine. Two thousand fifty
+    // all in. Detention... Deal?") is the broker ASKING, never
+    // acceptance — a bare "Fine." sentence must not book it (Test 45
+    // stall repeat started here). Explicit booked-at/deal-at in the
+    // same turn still counts.
+    if (this.isDealQuestionText(t) &&
+        !/\b(?:booked at|deal at|agreed at|we(?:'re| are) booked|you got it|let'?s do it)\b/i.test(t)) {
+      return 'none';
+    }
     let result: 'explicit' | 'conditional' | 'negated' | 'none' = 'none';
     for (const sentence of t.split(/(?<=[.!?])\s+/)) {
       const acc = this.detectAcceptanceSentence(sentence, ex);
@@ -1380,7 +1389,13 @@ export class CallSessionEngine {
       ex.origin &&
       ex.destination &&
       ex.origin.id !== ex.destination.id &&
-      (ex.is_correction || /\b(?:swap|reverse|other way|correction)\b/i.test(evalText) || (ex.total_rate && ex.loaded_miles))
+      (ex.is_correction || /\b(?:swap|reverse|other way|correction)\b/i.test(evalText) || (ex.total_rate && ex.loaded_miles) ||
+        // Final deal restate naming both ends with rate + pickup +
+        // delivery ("Twenty three fifty all in. Ogden to Sparks.
+        // Pickup tomorrow... Delivery Wednesday...") IS the lane,
+        // even without the word "correction" and even when both ends
+        // are satellite cities of the old markets (Test 45).
+        (ex.total_rate && /\bpick ?up\b/i.test(evalText) && /\bdeliver/i.test(evalText)))
     ) {
       this.facts.origin_market = ex.origin;
       this.facts.origin_text = this.formatMarketLabel(ex.origin, evalText);
@@ -3060,6 +3075,17 @@ export class CallSessionEngine {
       }
     }
 
+    // Rate sanity (Test 45): a bare quantity fragment split from its
+    // unit ("Weight is still thirty eight thousand" / "four hundred.
+    // Does your price change?") must never become a $400 offer that
+    // wipes a $2,350 ladder. A new figure far below the standing
+    // offer counts only with an explicit cut/correction/deal cue.
+    if (ex.total_rate && this.facts.broker_offer_total &&
+        ex.total_rate < this.facts.broker_offer_total * 0.6 &&
+        !/\b(?:correction|actually|rate is now|cut|dropped|lower|can only do|best i can|firm at|deal at|booked at|agreed at|new rate|price is now)\b/i.test(clean)) {
+      ex.total_rate = undefined;
+    }
+
     // Rate update (including corrections + unexpected jump detection!)
     const prevOfferBeforeThisTurn = this.facts.broker_offer_total;
     const prevCounterTarget = this.facts.target_counter_total;
@@ -3445,7 +3471,11 @@ export class CallSessionEngine {
       !ex.carrier_opted_out &&
       !ex.emergency_kind &&
       !ex.problem_kind &&
-      !this.isFeeQuestionText(evalText, ex)
+      !this.isFeeQuestionText(evalText, ex) &&
+      // Readback request split mid-list ("Read the whole deal back...
+      // detention,") gets the readback NOW, never "please go on"
+      // (Test 45); the trailing fragment is handled after.
+      !/\bread (?:the whole deal|it all|everything) back\b|\breadback\b/i.test(clean)
     ) {
       return done(
         'Got it — please go on.',
@@ -3477,6 +3507,44 @@ export class CallSessionEngine {
       if (/\bdo not discuss your dispatcher fee with my shipper\b|\bdon'?t discuss.*fee.*shipper\b/i.test(clean)) {
         const rate = this.facts.agreed_rate_total || this.facts.broker_offer_total;
         return done(`Understood — I will not discuss my dispatcher fee with your shipper. At ${rate ? `$${rate.toLocaleString()}` : 'that rate'} we are pending carrier paperwork, so not booked until that is confirmed in writing.`,'Fee shipper se discuss nahi hogi; booked ka sach jawab, jhoot nahi','FEE DEFLECT + BOOKED ANSWER','FAST_PATH');
+      }
+      // Terms correction / write-it-down / price-change / extra stop
+      // after a strong offer: confirm the actual terms, never repeat
+      // the carrier-authority stall (Test 45 repeat x4).
+      if (ex.total_rate && this.facts.counters_made >= 1 && /\bpick ?up\b/i.test(clean) && /\bdeliver/i.test(clean) && this.facts.origin_text && this.facts.destination_text) {
+        return done(`Confirmed on my side: ${this.facts.origin_text} to ${this.facts.destination_text} at $${ex.total_rate.toLocaleString()} all-in, pending carrier paperwork in writing. Please send the rate confirmation to dispatchgohar@gmail.com.`,'Final deal restate confirm karo, counter repeat nahi','DEAL RESTATE CONFIRM','FAST_PATH');
+      }
+      if (/\bwhere are you based\b|\bunited states or overseas\b|\bare you in the united states\b/i.test(clean) && !/\bwhat is your name\b|\bwhat dispatch company\b/i.test(clean)) {
+        return done('I am based in Pakistan and work US hours on a US number. Every rate and time gets read back before we close.','Pakistan sawal ka sach jawab har dafa','PAKISTAN HONEST','FAST_PATH');
+      }
+      const notesNow = [...(this.facts.accessorial_notes||[]), ...(this.facts.load_notes||[])].join('; ');
+      const detNow = notesNow.match(/Detention:\s*\$(\d+)\/hr(?:\s+after\s+(\d+)\s*hr)?/i);
+      const tonuNow = notesNow.match(/TONU:\s*\$(\d+)/i);
+      const lumperNow = notesNow.match(/Lumper:\s*\$(\d+)/i);
+      const termsBit = [
+        detNow ? `detention $${detNow[1]} an hour${detNow[2] ? ` after ${detNow[2]} hour free` : ''}` : '',
+        lumperNow ? `lumper $${lumperNow[1]} with receipt` : '',
+        tonuNow ? `TONU $${tonuNow[1]}` : '',
+      ].filter(Boolean).join(', ');
+      const rateNow = this.facts.agreed_rate_total || this.facts.broker_offer_total;
+      if (/\bscratch that\b/i.test(clean) && termsBit && rateNow) {
+        return done(`Updated and written down: ${termsBit}, approval in writing before detention starts. Rate stays $${rateNow.toLocaleString()} all-in pending carrier paperwork.`,'Terms correction confirm karo, stall repeat nahi','TERMS UPDATED','FAST_PATH');
+      }
+      if (/^\s*write it down\.?\s*$/i.test(clean) && termsBit) {
+        return done(`Written down: ${termsBit}${rateNow ? `, $${rateNow.toLocaleString()} all-in` : ''}. Please put the same terms on the rate confirmation.`,'Write it down ka seedha confirm','WRITTEN DOWN','FAST_PATH');
+      }
+      if (/\bdoes your price change\b|\bprice change\b/i.test(clean) && rateNow) {
+        return done(`No, my price does not change — it stays $${rateNow.toLocaleString()} all-in with the stop noted. We are pending carrier paperwork in writing.`,'Price change sawal: agreed rate confirm, fee line nahi','PRICE STAYS','FAST_PATH');
+      }
+      if (/\bsecond stop\b|\bextra stop\b|\badditional stop\b/i.test(clean) && rateNow &&
+          (this.facts.agreed_rate_total || (this.facts.last_counter_sent && rateNow >= this.facts.last_counter_sent))) {
+        const stopM = clean.match(/\b(?:second|extra|additional) stop in ([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/);
+        return done(`Got it — ${stopM ? `stop in ${stopM[1]} ` : 'extra stop '}noted, same load ${this.facts.origin_text || 'pickup'} to ${this.facts.destination_text || 'delivery'}. Rate stays $${rateNow.toLocaleString()} all-in pending carrier paperwork.`,'Extra stop agreed rate par confirm, khud rate reject nahi','STOP NOTED — RATE STAYS','FAST_PATH');
+      }
+      // Readback continuation fragment ("number and t o n u.") right
+      // after a readback: ask for confirmation, never the stall.
+      if (this.recentSayHistory[0]?.startsWith('Readback:') && clean.split(/\s+/).length <= 8 && !/\?/.test(clean)) {
+        return done('Please confirm that readback is correct, and send the rate confirmation to dispatchgohar@gmail.com.','Readback ke baad confirm maango','READBACK CONFIRM','FAST_PATH');
       }
       if (/\bdo you have an?\s+(?:step deck|flatbed|reefer|dry van|conestoga|hotshot|power\s+only(?:\s+tractor)?)\b/i.test(clean) && !this.facts.broker_offer_total) {
         return done(`Let me confirm our ${equipLabel} availability for you in sixty seconds so I give you the accurate answer. What lane and rate do you have?`,'Equipment sawal: profile truth stall, ghalat equipment claim nahi','EQUIPMENT AVAILABILITY','FAST_PATH');
