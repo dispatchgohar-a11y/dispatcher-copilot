@@ -623,6 +623,26 @@ export function hasAccessorialTerm(text: string, kind: 'detention' | 'lumper'): 
 export function normalizeSttMishears(text: string): string {
   let out = text;
   out = out.replace(/\bdead\s+head\b/gi, 'deadhead');
+  // Power-only STT garbles (Test 44: "do you have a power / leak tractor"
+  // = power-only tractor). Only before tractor/unit/carrier/coverage.
+  out = out.replace(
+    /\bpower\s+(?:leak|lead|only)\s+(tractor|unit|carrier|coverage)\b/gi,
+    'power only $1'
+  );
+  // Hundred garble in a miles figure (Test 44: "Miles are six under
+  // twelve, not five ninety" = six hundred twelve). Guarded to a miles
+  // context so a real limit ("six under twelve dollars") stays.
+  out = out.replace(
+    /\b(one|two|three|four|five|six|seven|eight|nine)\s+under\s+(eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\b/gi,
+    (m, ones: string, tail: string, offset: number, whole: string) => {
+      const before = whole.slice(Math.max(0, offset - 40), offset);
+      const after = whole.slice(offset + m.length, offset + m.length + 32);
+      return /\b(?:miles?|about|around|roughly)\b[^.!?\n]{0,24}$/i.test(before) ||
+        /^\s*(?:miles?|,?\s*not\b)/i.test(after)
+        ? `${ones} hundred ${tail}`
+        : m;
+    }
+  );
   // "stepped deck" -> step deck, "dry band(s)" -> dry van(s),
   // "bumper fee" -> lumper fee (accessorial mis-hears).
   out = out.replace(/\bstepped[-\s]+decks?\b/gi, (m) => (/s$/i.test(m) ? 'step decks' : 'step deck'));
@@ -2860,6 +2880,40 @@ export class EntityExtractor {
       }
       if (/\b(?:must|needs?\s+to|has\s+to|have\s+to)\s+scale\b|\bscale\s+before\s+leaving\b/i.test(text)) {
         notes.push('Scale: driver must scale before leaving');
+      }
+      // Power-only / sealed-trailer requirements (Test 44: every one of
+      // these was dropped). Requirement cue binds the item; a plain
+      // statement of fact ("trailer is sealed") is itself the note.
+      if (/\btrailer\s+is\s+sealed\b|\bsealed\s+(?:dry\s+van\s+)?trailer\b|\bloaded\s+sealed\b/i.test(text)) {
+        notes.push('Trailer: sealed load');
+      }
+      if (/\bkingpin\s+lock\b/i.test(text) && !/\bno\s+kingpin\s+lock\b/i.test(text)) {
+        notes.push('Power only: kingpin lock required');
+      }
+      if (/\bglad\s*hand\s+seal\b/i.test(text)) {
+        notes.push('Power only: glad hand seal required');
+      }
+      if (/\bscale\s+ticket\b/i.test(text)) {
+        notes.push('Scale ticket: required before leaving');
+      }
+      if (/\bno\s+trailer\s+interchange\s+fee\b|\btrailer\s+interchange\s+fee\s+(?:is\s+)?(?:waived|free|included)\b/i.test(text)) {
+        notes.push('Trailer interchange: no fee');
+      } else {
+        const tif = text.match(/\btrailer\s+interchange\s+fee\b[^.!?\n]{0,24}?\$\s*(\d{2,4})\b/i);
+        if (tif) notes.push(`Trailer interchange fee: $${Number(tif[1]).toLocaleString()}`);
+        else if (/\btrailer\s+interchange\b/i.test(text)) notes.push('Trailer interchange: required');
+      }
+      {
+        const ret = text.match(
+          /\bempty\s+trailer\s+(?:comes?|goes?|returns?|brought)\s+back\s+to\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b/
+        );
+        if (ret) notes.push(`Empty trailer return: back to ${ret[1]}`);
+        else if (/\breturn\s+(?:the\s+)?empty\s+trailer\b|\bempty\s+return\b/i.test(text)) {
+          notes.push('Empty trailer return: required');
+        }
+      }
+      if (/\bphoto\s+of\s+the\s+seal\b|\bseal\s+photo\b/i.test(text)) {
+        notes.push('Photo: seal photo before leaving yard');
       }
       // Securement / PPE / site requirements. A requirement cue must
       // bind the item ("needs chains and a full tarp", "hard hat

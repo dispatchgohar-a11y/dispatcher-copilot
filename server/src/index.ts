@@ -11,6 +11,7 @@ import { DeepgramStreamClient } from './deepgram-client.js';
 import { GroqClient } from './groq-client.js';
 import { getRecentServerErrors, logServerEvent } from './logger.js';
 import { formatReadableReportTxt } from './report-generator.js';
+import { BUILD_ID } from './build-info.js';
 import { CallSessionEngine } from './state-machine.js';
 import type { CallMode, CallOutcome, CarrierProfilesStore, EffortLogEntry, RateConfig } from './types.js';
 
@@ -97,6 +98,13 @@ export async function buildApp() {
     await app.register(fastifyStatic, {
       root: PWA_DIST,
       prefix: '/',
+      // index.html / sw.js / registerSW.js must never be HTTP-cached, or
+      // UPDATE.bat builds a new screen the browser never loads (Test 44).
+      setHeaders: (res, filePath) => {
+        if (/(?:index\.html|sw\.js|registerSW\.js|manifest\.webmanifest)$/.test(filePath)) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        }
+      },
     });
   }
 
@@ -114,6 +122,7 @@ export async function buildApp() {
     if (!groqConfigured) warnings.push('GROQ_API_KEY missing — template replies only');
     return {
       ok: true,
+      build_id: BUILD_ID,
       ready: deepgramConfigured && groqConfigured,
       warnings,
       pid: process.pid,

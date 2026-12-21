@@ -231,6 +231,7 @@ export interface CarrierReportDetails {
 
 export interface CallReport {
   id: string;
+  build_id?: string;
   call_mode?: CallMode;
   broker_tone?: BrokerTone;
   market_color?: MarketColor;

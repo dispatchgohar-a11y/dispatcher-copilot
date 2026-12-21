@@ -929,6 +929,29 @@ export class CallSessionEngine {
       // type (Test 43: STEP DECK + FLATBED). Only an explicit
       // correction replaces it. Counts are fleet-only, never broker.
       if (this.facts.call_mode !== 'CARRIER_SALES') count = null;
+      // Power-only role wins over trailer type (Test 44): broker asks for
+      // a power-only tractor/carrier/coverage, the "loaded dry van
+      // trailer" is the trailer being pulled, not the equipment wanted.
+      // Rate enum stays dry_van; the label becomes power only.
+      if (
+        this.facts.call_mode !== 'CARRIER_SALES' &&
+        equipment === 'power_only' &&
+        this.carrierEquipmentList.length > 0 &&
+        !this.carrierEquipmentList.some((e) => e.equipment === 'power_only') &&
+        /\bpower\s+only\s+(?:tractor|unit|carrier|coverage)\b|\bdo\s+you\s+have\s+a\s+power\b/i.test(turnText)
+      ) {
+        this.carrierEquipmentList = [{ equipment: 'power_only', count: null }];
+        continue;
+      }
+      // Trailer type never overwrites a locked power-only ask.
+      if (
+        this.facts.call_mode !== 'CARRIER_SALES' &&
+        equipment !== 'power_only' &&
+        this.carrierEquipmentList.some((e) => e.equipment === 'power_only') &&
+        /\b(?:loaded|sealed|empty)\b[^.!?]{0,24}\btrailer\b|\btrailer\b/i.test(turnText)
+      ) {
+        continue;
+      }
       const existing = this.carrierEquipmentList.find((e) => e.equipment === equipment);
       if (existing) {
         if (count !== null) existing.count = Math.max(existing.count ?? 0, count);
@@ -1204,10 +1227,16 @@ export class CallSessionEngine {
     if (!ex.loaded_miles && exWin.loaded_miles && /\b(?:miles?|to|from|pickup|delivery)\s*$/i.test(this.trailingClause)) {
       ex.loaded_miles = exWin.loaded_miles;
     }
-    // Split spoken miles: "nine" / "hundred miles" -> 900, not 100.
+    // Split spoken miles: "nine" / "hundred miles" -> 900, not 100;
+    // "about five" / "ninety miles" -> 590, not 90 (Test 44);
+    // "Miles are six" / "under twelve, not five ninety" -> 612.
     if (exWin.loaded_miles && ex.loaded_miles && exWin.loaded_miles > ex.loaded_miles &&
         /\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*$/i.test(this.trailingClause.trim()) &&
-        /^\s*hundred\b/i.test(text)) {
+        /^\s*(?:hundred|under|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\b/i.test(text)) {
+      ex.loaded_miles = exWin.loaded_miles;
+    }
+    if (!ex.loaded_miles && exWin.loaded_miles &&
+        /\bmiles?\s+(?:are|is)\s+(?:one|two|three|four|five|six|seven|eight|nine)\s*$/i.test(this.trailingClause.trim())) {
       ex.loaded_miles = exWin.loaded_miles;
     }
     // Split spoken/digit rate: "twenty" / "seven hundred dollars",
@@ -3449,7 +3478,7 @@ export class CallSessionEngine {
         const rate = this.facts.agreed_rate_total || this.facts.broker_offer_total;
         return done(`Understood — I will not discuss my dispatcher fee with your shipper. At ${rate ? `$${rate.toLocaleString()}` : 'that rate'} we are pending carrier paperwork, so not booked until that is confirmed in writing.`,'Fee shipper se discuss nahi hogi; booked ka sach jawab, jhoot nahi','FEE DEFLECT + BOOKED ANSWER','FAST_PATH');
       }
-      if (/\bdo you have an?\s+(?:step deck|flatbed|reefer|dry van|conestoga|hotshot)\b/i.test(clean) && !this.facts.broker_offer_total) {
+      if (/\bdo you have an?\s+(?:step deck|flatbed|reefer|dry van|conestoga|hotshot|power\s+only(?:\s+tractor)?)\b/i.test(clean) && !this.facts.broker_offer_total) {
         return done(`Let me confirm our ${equipLabel} availability for you in sixty seconds so I give you the accurate answer. What lane and rate do you have?`,'Equipment sawal: profile truth stall, ghalat equipment claim nahi','EQUIPMENT AVAILABILITY','FAST_PATH');
       }
     }
@@ -6242,7 +6271,10 @@ export class CallSessionEngine {
     if (!this.facts.broker_offer_total) {
       this.stage = 'DISCOVERY';
       const eqLabel = rateCfg.equipment[this.facts.equipment].label.toLowerCase();
-      const msg = profile.trailer_length_ft
+      const isPowerOnly = this.carrierEquipmentList[0]?.equipment === 'power_only';
+      const msg = isPowerOnly
+        ? 'What does this power-only load pay all-in?'
+        : profile.trailer_length_ft
         ? `My ${profile.trailer_length_ft}-foot ${eqLabel} — what does this load pay all-in?`
         : `What does this ${eqLabel} load pay all-in?`;
       return done(msg, tmpl.ask_details.why_rate, 'ASK RATE', 'FAST_PATH');

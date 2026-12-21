@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, Download, FileText, Mail, Printer, X } from 'lucide-react';
 import type { CallOutcome, CallReport } from '../types';
+import { PWA_BUILD_ID } from '../build-info';
 
 interface PostCallModalProps {
   report: CallReport;
@@ -17,7 +18,18 @@ function fmtMmSs(ms: number | null | undefined): string {
   return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
 function timelineSection(r: CallReport): string[] {
-  if (!r.turn_timeline?.length) return [];
+  // NEVER silently missing (Test 44): empty timeline still prints.
+  if (!r.turn_timeline?.length) {
+    const lines = (r.transcript_lines || []).filter(Boolean);
+    return [
+      '----------------------------------------------------',
+      'SAWAL-JAWAB TIME LOG (broker bola -> copilot SAY THIS, delay):',
+      'TIME NOT RECORDED — turn timeline empty (purana build/cache ho sakta hai: UPDATE.bat + Ctrl+Shift+R)',
+      ...(lines.length
+        ? lines.map((l) => `[--:--] ${l} -> NO REPLY RECORDED (TIME NOT RECORDED)`)
+        : ['[--:--] (no transcript) -> NO REPLY RECORDED (TIME NOT RECORDED)']),
+    ];
+  }
   return [
     '----------------------------------------------------',
     'SAWAL-JAWAB TIME LOG (broker bola -> copilot SAY THIS, delay):',
@@ -36,6 +48,7 @@ export function buildReadableText(r: CallReport): string {
       `GOHAR DISPATCH COPILOT — ${r.call_mode} REPORT`,
       '====================================================',
       `Report ID:       ${r.id}`,
+      `Build:           server ${r.build_id || 'OLD/UNKNOWN'} / screen ${PWA_BUILD_ID}${r.build_id && r.build_id !== PWA_BUILD_ID ? ' — MISMATCH: UPDATE.bat + Ctrl+Shift+R' : ''}`,
       `Outcome:         ${r.outcome}`,
       `Problem Type:    ${pr?.problem_type || 'PROBLEM'}`,
       `Load #:          ${pr?.load_number || 'Not provided'}`,
@@ -71,6 +84,7 @@ export function buildReadableText(r: CallReport): string {
       'GOHAR DISPATCH COPILOT — CARRIER SALES CALL REPORT',
       '====================================================',
       `Report ID:       ${r.id}`,
+      `Build:           server ${r.build_id || 'OLD/UNKNOWN'} / screen ${PWA_BUILD_ID}${r.build_id && r.build_id !== PWA_BUILD_ID ? ' — MISMATCH: UPDATE.bat + Ctrl+Shift+R' : ''}`,
       `Outcome:         ${outcomeDisplay}`,
       `Mode / Tone:     CARRIER_SALES · ${r.broker_tone || 'NEUTRAL'}`,
       `Call Time (PKT): ${r.started_at_pkt}`,
@@ -106,6 +120,7 @@ export function buildReadableText(r: CallReport): string {
     'GOHAR DISPATCH COPILOT — DISPATCH CALL REPORT',
     '====================================================',
     `Report ID:       ${r.id}`,
+      `Build:           server ${r.build_id || 'OLD/UNKNOWN'} / screen ${PWA_BUILD_ID}${r.build_id && r.build_id !== PWA_BUILD_ID ? ' — MISMATCH: UPDATE.bat + Ctrl+Shift+R' : ''}`,
     `Outcome:         ${r.outcome}`,
     ...(r.is_estimate ? [`Estimate Flag:   ESTIMATE (${(r.estimate_reasons || []).join('; ') || 'Default CPM/rate band used'})`] : []),
     ...(r.refused_reason_codes?.length ? [`Refused Reasons: ${r.refused_reason_codes.join('; ')}`] : []),

@@ -27,6 +27,11 @@ export default defineConfig({
         ],
       },
       workbox: {
+        // Test 44: old cached screen hid the new time log. New build
+        // must take over immediately after UPDATE.bat, not next visit.
+        skipWaiting: true,
+        clientsClaim: true,
+        cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,svg}'],
         navigateFallbackDenylist: [/^\/api\//, /^\/ws\//],
         runtimeCaching: [

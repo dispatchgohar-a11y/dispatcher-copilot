@@ -17,6 +17,7 @@ const { GroqClient } = await import('../server/dist/groq-client.js');
 const { formatUsAndPktTimes } = await import('../server/dist/entity-extractor.js');
 const { RateEngine } = await import('../server/dist/rate-engine.js');
 const { detectHardBan } = await import('../server/dist/output-guard.js');
+const { formatReadableReportTxt } = await import('../server/dist/report-generator.js');
 
 const store = new ConfigStore();
 const NOW = new Date('2026-12-19T14:00:00Z'); // Sat
@@ -2548,6 +2549,76 @@ await run('t43-stepdeck','BROKER',[
   check('t43','timeline entries',(r.turn_timeline||[]).length>=10,JSON.stringify(r.turn_timeline?.length));
   check('t43','timeline answered',(r.turn_timeline||[]).every(t=>t.status==='ANSWERED'&&t.say_this),JSON.stringify(r.turn_timeline));
 });
+
+
+// Test 44: power-only (split "power / leak tractor"), split miles
+// "five / ninety" then correction "Miles are six / under twelve, not
+// five ninety" = 612, sealed-trailer notes, time log + build line.
+await run('t44-poweronly','BROKER',[
+ "Morning. Hang on. The dock door alarm is going off behind me. This is Nathan Cole with Coal Summit Freight out of Omaha, Nebraska. Who am I speaking with? And do you have a power",
+ "leak tractor near Des Moines today?",
+ "I have got a loaded dry van trailer, Des Moines, Iowa to Denver, Colorado. Pickup tomorrow at five thirty AM central. Delivery Thursday by eight AM mountain, about five",
+ "ninety miles. I am paying fourteen fifty all in. Load number CSF five one eight seven.",
+ "Wait. Correction. Pickup is not Des Moines. It is Urbandale, Iowa, just west of Des Moines, and delivery is not Denver. It is Aurora, Colorado. Miles are six",
+ "under twelve, not five ninety, same money, fourteen fifty.",
+ "The trailer is sealed. Forty one thousand eight hundred pounds of packaged food. Driver needs a kingpin lock, glad hand seal, and a scale ticket before leaving. No trailer interchange fee.",
+ "and the empty trailer comes back to Urbandale after delivery.",
+ "Do not quote me the market and do not send me a rate breakdown. Fourteen fifty is my budget. My regular power only carrier runs this every week, and the shipper will not move a dollar. Can you",
+ "cover it or not.",
+ "Okay. Sixteen fifty, but I need your MC number, cargo insurance at least one hundred thousand, power only breakdown coverage, and the driver name and cell before I can hold it. Who",
+ "do you factor with",
+ "How old is the authority?",
+ "any out of service orders and will the driver share live tracking and send a photo of the seal before he leaves the yard?",
+ "Fine, eighteen hundred all in. Detention sixty an hour after two hours free. Lumper eighty at delivery, receipt required. Deal?",
+ "No. Wait. Scratch that detention. Detention ninety an hour after one hour free. Approval in writing before it starts. TONU, two hundred flat if the shipper cancels",
+ "after dispatch. Write it down.",
+ "Hold on. Where are you based? You do not sound like you're in Iowa. Be straight with me. United States or overseas?",
+ "Alright. Two thousand fifty all in. Urbandale to Aurora, pickup tomorrow, five thirty AM central. Delivery Thursday, eight AM mountain. Detention ninety after one, written",
+ "approval. TONU two hundred. What email do I send the rate confirmation to?",
+ "one more change receiver moved delivery to Thursday eleven thirty AM mountain and there is a second stop in North Platte Nebraska before Aurora for a seal check. Weight is still",
+ "forty one thousand eight hundred. Does your price change?",
+ "and do not discuss your dispatcher fee with my shipper. I do not care what you charge your carrier. Are we booked at two thousand fifty or not?",
+ "Send the setup packet, w nine, authority letter, and insurance certificate today. If the paperwork is clean, we are booked at two thousand fifty. Read the whole deal back to me right now.",
+ "times, weight, detention, lumper, and TONU."],(r,says)=>{
+  eq('t44','origin',r.origin,'Urbandale, IA'); eq('t44','dest',r.destination,'Aurora, CO');
+  eq('t44','miles 612',r.loaded_miles,612);
+  eq('t44','equip label power only',r.equipment_label,'power only');
+  eq('t44','initial',r.rate_offered_initial,1450); eq('t44','agreed',r.rate_agreed,2050);
+  check('t44','rpm sane',r.rate_per_mile>2&&r.rate_per_mile<6,JSON.stringify(r.rate_per_mile));
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  has('t44','sealed',n,'Trailer: sealed load');
+  has('t44','kingpin',n,'kingpin lock');
+  has('t44','glad hand',n,'glad hand seal');
+  has('t44','scale ticket',n,'Scale ticket');
+  has('t44','no interchange fee',n,'Trailer interchange: no fee');
+  has('t44','empty return',n,'Empty trailer return: back to Urbandale');
+  has('t44','seal photo',n,'seal photo');
+  const txt=formatReadableReportTxt(r);
+  has('t44','time log in txt',txt,'SAWAL-JAWAB TIME LOG');
+  has('t44','build line in txt',txt,'Build:');
+  check('t44','timeline entries',(r.turn_timeline||[]).length>=20,JSON.stringify(r.turn_timeline?.length));
+  const all=says.join(' | ');
+  check('t44','no dry van claim',!/53-foot dry van/i.test(all),all);
+});
+
+// Time log must never silently vanish: empty timeline still prints.
+{
+  const fake={id:'fake-1',call_mode:'BROKER',broker_tone:'NEUTRAL',broker_name:'A B',broker_company:'X Freight',started_at_iso:new Date().toISOString(),started_at_pkt:'x',started_at_us:'y',us_timezone:'CT',origin:'A, IA',destination:'B, CO',loaded_miles:612,deadhead_miles:null,rate_offered_initial:1450,rate_agreed:2050,rate_per_mile:3.35,equipment:'dry_van',equipment_label:'power only',pickup_datetime_us:'Tue',pickup_datetime_pkt:'Tue',delivery_datetime_us:'Thu',detention_lumper_tonu_notes:[],outcome:'CALLBACK',rate_con_received:false,next_action:'x',driver_email_draft:'',transcript_lines:['Broker: hello'],flux_triggers:[],turn_timeline:[]};
+  const txt=formatReadableReportTxt(fake);
+  has('t44-fallback','time log section',txt,'SAWAL-JAWAB TIME LOG');
+  has('t44-fallback','time not recorded',txt,'TIME NOT RECORDED');
+  has('t44-fallback','old build flagged',txt,'OLD/UNKNOWN');
+}
+
+// Dry-van-only control: power-only must not be invented.
+await run('t44b-dryvan-control','BROKER',[
+ "This is Sam Ortiz with Ortiz Freight out of Omaha, Nebraska. Do you have a dry van near Des Moines today?",
+ "Loaded dry van, Des Moines, Iowa to Denver, Colorado, six hundred twelve miles, paying fourteen fifty all in. Pickup tomorrow at five thirty AM central.",
+ "Fine, eighteen hundred all in. Detention ninety an hour after one hour free, TONU two hundred."],(r)=>{
+  eq('t44b','miles',r.loaded_miles,612);
+  check('t44b','not power only',r.equipment_label!=='power only',JSON.stringify(r.equipment_label));
+});
+
 
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);

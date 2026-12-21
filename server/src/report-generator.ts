@@ -1,4 +1,5 @@
 import { EMERGENCY_OUTCOMES, type CallFacts, type CallOutcome, type CallReport, type CarrierProfile } from './types.js';
+import { BUILD_ID } from './build-info.js';
 
 export function formatDualClock(date: Date, usTz: string, usTzLabel: string): {
   pkt: string;
@@ -301,6 +302,7 @@ export function createCallReport(params: {
 
     return {
       id,
+      build_id: BUILD_ID,
       call_mode: 'CARRIER_SALES',
       broker_tone: facts.broker_tone,
       market_color: undefined,
@@ -392,6 +394,7 @@ export function createCallReport(params: {
 
     return {
       id,
+      build_id: BUILD_ID,
       call_mode: facts.call_mode,
       broker_tone: facts.broker_tone,
       is_estimate: Boolean(facts.is_estimate),
@@ -482,6 +485,7 @@ export function createCallReport(params: {
 
   return {
     id,
+    build_id: BUILD_ID,
     call_mode: facts.call_mode,
     broker_tone: facts.broker_tone,
     market_color: marketColor,
@@ -538,7 +542,20 @@ function fmtMmSs(ms: number | null | undefined): string {
   return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
 function timelineSection(r: CallReport): string[] {
-  if (!r.turn_timeline?.length) return [];
+  // NEVER silently missing (Test 44): if turn_timeline is empty (old
+  // build / old cache / bug), the section still prints from transcript
+  // + flux triggers with TIME NOT RECORDED, so the gap is visible.
+  if (!r.turn_timeline?.length) {
+    const lines = (r.transcript_lines || []).filter(Boolean);
+    return [
+      '----------------------------------------------------',
+      'SAWAL-JAWAB TIME LOG (broker bola -> copilot SAY THIS, delay):',
+      'TIME NOT RECORDED — turn timeline empty (purana build/cache ho sakta hai: UPDATE.bat + Ctrl+Shift+R)',
+      ...(lines.length
+        ? lines.map((l) => `[--:--] ${l} -> NO REPLY RECORDED (TIME NOT RECORDED)`)
+        : ['[--:--] (no transcript) -> NO REPLY RECORDED (TIME NOT RECORDED)']),
+    ];
+  }
   return [
     '----------------------------------------------------',
     'SAWAL-JAWAB TIME LOG (broker bola -> copilot SAY THIS, delay):',
@@ -561,6 +578,7 @@ export function formatReadableReportTxt(r: CallReport): string {
       'GOHAR DISPATCH COPILOT — CARRIER SALES CALL REPORT',
       '====================================================',
       `Report ID:       ${r.id}`,
+      `Build:           server ${r.build_id || 'OLD/UNKNOWN — UPDATE.bat + Ctrl+Shift+R'}`,
       `Outcome:         ${outcomeDisplay}`,
       `Mode / Tone:     CARRIER_SALES · ${r.broker_tone || 'NEUTRAL'}`,
       `Call Time (PKT): ${r.started_at_pkt}`,
@@ -602,6 +620,7 @@ export function formatReadableReportTxt(r: CallReport): string {
       `GOHAR DISPATCH COPILOT — ${r.call_mode} REPORT`,
       '====================================================',
       `Report ID:       ${r.id}`,
+      `Build:           server ${r.build_id || 'OLD/UNKNOWN — UPDATE.bat + Ctrl+Shift+R'}`,
       `Outcome:         ${r.outcome}`,
       `Problem Type:    ${pr?.problem_type || 'PROBLEM'}`,
       `Load #:          ${pr?.load_number || 'Not provided'}`,
@@ -631,6 +650,7 @@ export function formatReadableReportTxt(r: CallReport): string {
     'GOHAR DISPATCH COPILOT — DISPATCH CALL REPORT',
     '====================================================',
     `Report ID:       ${r.id}`,
+      `Build:           server ${r.build_id || 'OLD/UNKNOWN — UPDATE.bat + Ctrl+Shift+R'}`,
     `Outcome:         ${r.outcome}`,
     ...(r.is_estimate ? [`Estimate Flag:   ESTIMATE (${(r.estimate_reasons || []).join('; ') || 'Default CPM/rate band used'})`] : []),
     ...(r.refused_reason_codes?.length ? [`Refused Reasons: ${r.refused_reason_codes.join('; ')}`] : []),
