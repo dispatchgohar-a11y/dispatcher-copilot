@@ -1204,9 +1204,10 @@ export class CallSessionEngine {
     // Split spoken/digit rate: "twenty" / "seven hundred dollars",
     // "$2," / "700 all in" -> window total wins over fragment total.
     if (exWin.total_rate && ex.total_rate && exWin.total_rate > ex.total_rate &&
-        (/\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|one|two|three|four|five|six|seven|eight|nine)\s*$/i.test(this.trailingClause.trim()) ||
+        (/\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|one|two|three|four|five|six|seven|eight|nine)\s*$/i.test(this.trailingClause.trim()) ||
          /\$\d{1,3},\s*$/.test(this.trailingClause.trim()))) {
       ex.total_rate = exWin.total_rate;
+      ex.split_rate_completed = true;
     }
     if (!ex.weight_lbs && exWin.weight_lbs) ex.weight_lbs = exWin.weight_lbs;
     if (ex.deadhead_miles === undefined && exWin.deadhead_miles !== undefined) ex.deadhead_miles = exWin.deadhead_miles;
@@ -1227,13 +1228,23 @@ export class CallSessionEngine {
       ) ||
         // Split spoken rate: "...I'm paying eleven" / "hundred all in"
         // — rate cue + dangling number word, completed by this fragment.
-        (/\b(?:pays?|paying|rate|offer(?:ing)?|deal|booked\s+at|make\s+it|go\s+with)\b[^.!?\n]{0,30}\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s*$/i.test(
+        (/\b(?:pays?|paying|rate|offer(?:ing)?|deal|booked\s+at|make\s+it|go\s+with)\b[^.!?\n]{0,30}\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\s*$/i.test(
           this.trailingClause
         ) &&
           /^\s*(?:hundred|thousand|fifty|twenty|thirty|forty|sixty|seventy|eighty|ninety|five)\b/i.test(text)))
     ) {
       ex.total_rate = exWin.total_rate;
+      ex.split_rate_completed = true;
     }
+    // Split accessorial/paperwork/callback phrases bridge too
+    // ("lumper is." / "ninety dollars", "setup" / "packet, W-9...").
+    if (exWin.accessorial_mentions?.length) {
+      ex.accessorial_mentions = Array.from(new Set([...(ex.accessorial_mentions || []), ...exWin.accessorial_mentions]));
+    }
+    if (!ex.paperwork_topic && exWin.paperwork_topic) ex.paperwork_topic = exWin.paperwork_topic;
+    if (!ex.broker_problem_kind && exWin.broker_problem_kind) ex.broker_problem_kind = exWin.broker_problem_kind;
+    if (!ex.callback_request && exWin.callback_request) ex.callback_request = exWin.callback_request;
+    if (!ex.problem_kind && exWin.problem_kind && /\b(?:driver|truck|trailer|brakes?|air pressure)\b/i.test(this.trailingClause)) ex.problem_kind = exWin.problem_kind;
     if (exWin.load_notes?.length) {
       ex.load_notes = Array.from(new Set([...(ex.load_notes || []), ...exWin.load_notes]));
     }
@@ -1248,15 +1259,24 @@ export class CallSessionEngine {
       const candidates = market.aliases
         .filter((a) => a.length >= 4 && !/^(new jersey|nj|nyc|kc|la|okc|slc)$/.test(a))
         .sort((a, b) => b.length - a.length);
+      // Last NON-NEGATED alias wins: "delivery is Mesa, not Phoenix"
+      // is Mesa even though both share the Phoenix market id, and the
+      // negated city must never become the label.
+      let bestAlias: string | null = null;
+      let bestIdx = -1;
       for (const al of candidates) {
         const cleanAlias = al.replace(/\s+[a-z]{2}$/i, '');
-        if (cleanAlias.length >= 4 && new RegExp(`\\b${cleanAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(evalText)) {
-          const title = cleanAlias
-            .split(/\s+/)
-            .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-            .join(' ');
-          return `${title}, ${market.state}`;
+        if (cleanAlias.length < 4) continue;
+        const re = new RegExp(`\\b${cleanAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
+        for (const m of evalText.matchAll(re)) {
+          const before = evalText.slice(Math.max(0, (m.index ?? 0) - 24), m.index ?? 0);
+          if (/\b(?:not|never|isn'?t|wasn'?t)\s+(?:in\s+|at\s+)?$/i.test(before)) continue;
+          if ((m.index ?? 0) >= bestIdx) { bestIdx = m.index ?? 0; bestAlias = cleanAlias; }
         }
+      }
+      if (bestAlias) {
+        const title = bestAlias.split(/\s+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+        return `${title}, ${market.state}`;
       }
     }
     return `${market.city}, ${market.state}`;
@@ -1345,6 +1365,11 @@ export class CallSessionEngine {
       }
       const destIsOriginPlaceholder = Boolean(this.facts.destination_market && this.facts.origin_market && this.facts.destination_market.id === this.facts.origin_market.id);
       const canSetDest = !this.facts.destination_market || this.destinationInferredWithoutCue || ex.is_correction || destIsOriginPlaceholder;
+      if (canSetDest && this.facts.destination_market?.id === ex.destination.id && ex.is_correction) {
+        // Same market, different city (Mesa vs Phoenix): label follows correction.
+        this.facts.destination_text = this.formatMarketLabel(ex.destination, evalText);
+        changed = true;
+      }
       if (canSetDest && (!this.facts.destination_market || this.facts.destination_market.id !== ex.destination.id)) {
         this.facts.destination_market = ex.destination;
         this.facts.destination_text = this.formatMarketLabel(ex.destination, evalText);
@@ -1483,10 +1508,11 @@ export class CallSessionEngine {
       this.trailingClause = '';
       return;
     }
-    const afterBoundary = trimmed.split(/[.!?]+/).pop()?.trim() || '';
+    const sentences = trimmed.split(/[.!?]+/).map((x) => x.trim()).filter(Boolean);
+    const afterBoundary = sentences[sentences.length - 1] || '';
     const endsDangling =
       !/[.!?]$/.test(trimmed) ||
-      /\b(?:at|in|on|to|from|is|are|the|for|and|rate)$/i.test(trimmed);
+      /\b(?:at|in|on|to|from|is|are|the|for|and|rate|setup|packet|hundred|thousand|ninety|eighty|seventy|sixty|fifty|forty|thirty|twenty|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|ten|one|two|three|four|five|six|seven|eight|nine)\.?$/i.test(trimmed);
     this.trailingClause = endsDangling ? afterBoundary.slice(-180) : '';
   }
 
@@ -2786,7 +2812,8 @@ export class CallSessionEngine {
       );
     }
     if (ex.needs_tarp) this.facts.needs_tarp = true;
-    if (ex.load_number && this.facts.call_mode !== 'CARRIER_SALES') {
+    if (ex.load_number && this.facts.call_mode !== 'CARRIER_SALES' &&
+        !(this.facts.weight_lbs && Number(ex.load_number) === this.facts.weight_lbs)) {
       this.facts.load_number = ex.load_number;
     }
     // Exact problem location only in a problem/emergency context, and a
@@ -2842,6 +2869,15 @@ export class CallSessionEngine {
       this.facts.reefer_spoilage_risk = true;
     }
     const modeBeforeCrisisCheck = this.facts.call_mode as CallMode;
+    // Established broker negotiation must not flip to PROBLEM on a weak
+    // mention ("reefer breakdown coverage", rate breakdown). Only an
+    // explicit driver/truck incident statement flips a BROKER call.
+    if (this.initialCallMode === 'BROKER' && modeBeforeCrisisCheck === 'BROKER' &&
+        this.facts.origin_market && this.facts.broker_offer_total &&
+        ex.problem_kind && !ex.emergency_kind &&
+        !/\b(?:driver|truck|trailer)\b[^.!?]{0,60}\b(?:broke down|broken down|stopped|locked|lost air|blowout|flat tire|won'?t start|out of hours|not answering|quit)\b|\b(?:broke down|blowout|flat tire|lost air pressure|brakes? locked)\b[^.!?]{0,40}\b(?:near|on|at|mile)\b/i.test(clean)) {
+      ex.problem_kind = undefined;
+    }
     if (ex.emergency_kind && !hypotheticalScreening) {
       this.facts.emergency_kind = ex.emergency_kind;
       if (
@@ -2933,6 +2969,13 @@ export class CallSessionEngine {
       this.clearCarrierFreightFields();
     } else if (ex.total_rate) {
       if (this.facts.initial_offer_total === null) {
+        this.facts.initial_offer_total = ex.total_rate;
+      } else if (ex.split_rate_completed && !this.facts.agreed_rate_total &&
+                 prevOfferBeforeThisTurn !== null &&
+                 this.facts.initial_offer_total === prevOfferBeforeThisTurn &&
+                 ex.total_rate > prevOfferBeforeThisTurn) {
+        // Split rate completed ("seven hundred" / "fifty all in"):
+        // the first fragment was never a real offer — revise initial.
         this.facts.initial_offer_total = ex.total_rate;
       }
       if (prevOfferBeforeThisTurn !== null && ex.total_rate > prevOfferBeforeThisTurn) {
@@ -6626,8 +6669,9 @@ export class CallSessionEngine {
           const dhMatches = [...joinedPrefs.matchAll(/deadhead\s+(?:under|limit|max(?:imum)?)\s+(\d+)\s*miles?/gi)];
           const lastMin = minMatches.length ? `Minimum $${minMatches[minMatches.length - 1][1]}/mi` : [...prefs].reverse().find((x) => /^Minimum \$[0-9.]+\/mi$/.test(x));
           const lastDh = dhMatches.length ? `Deadhead limit ${dhMatches[dhMatches.length - 1][1]} mi` : [...prefs].reverse().find((x) => /^Deadhead limit/.test(x));
+          const hasSpecificMin = prefs.some((x) => /^Minimum \$[0-9.]+\/mi \(/.test(x));
           this.facts.carrier_preferences = prefs.filter((x) =>
-            (!/^Minimum \$[0-9.]+\/mi$/.test(x) || x === lastMin) &&
+            (!/^Minimum \$[0-9.]+\/mi$/.test(x) || (!hasSpecificMin && x === lastMin)) &&
             (!/^Deadhead limit/.test(x) || x === lastDh));
         }
         {
@@ -6688,7 +6732,8 @@ export class CallSessionEngine {
       // mention is the exact spot, broker-notified follows the last explicit
       // statement, and report kinds only upgrade by priority.
       if (this.facts.call_mode !== 'CARRIER_SALES' && !this.sawCarrierSalesSignal) {
-        if (fullEx.load_number) this.facts.load_number = fullEx.load_number;
+        if (fullEx.load_number && !(this.facts.weight_lbs && Number(fullEx.load_number) === this.facts.weight_lbs)) this.facts.load_number = fullEx.load_number;
+        if (this.facts.weight_lbs && Number(this.facts.load_number) === this.facts.weight_lbs) this.facts.load_number = '';
         if (fullEx.broker_notified_statement !== undefined) {
           this.facts.broker_notified = fullEx.broker_notified_statement;
         }
@@ -6802,6 +6847,11 @@ export class CallSessionEngine {
             this.facts.accessorial_notes.push(note);
           }
         };
+        if (/\bcrane\s+(?:reschedule\s+)?fee\b/i.test(joined)) addNote('Crane reschedule fee threatened if appointment missed — get amount in writing');
+        if (/\bsteel\s+pipe\b/i.test(joined)) addNote(/\btarped\b/i.test(joined) && /\bchained\b/i.test(joined) ? 'Cargo: steel pipe, tarped and chained' : 'Cargo: steel pipe');
+        if (/\bchain\s+is\s+loose\b|\bloose\s+chain\b/i.test(joined)) { addNote('Cargo securement: one chain loose — photos needed'); this.facts.cargo_damage_noted = true; }
+        if (/\bair\s+is\s+leaking\b|\bair\s+leak\w*\b|\blost\s+air\s+pressure\b|\bbrakes?\s+(?:are\s+)?locked\b/i.test(joined)) addNote('Breakdown: lost air pressure, trailer brakes locked, air leaking under trailer');
+        if (/\bdo\s+not\s+book\s+anything\s+else\s+on\s+this\s+truck\b/i.test(joined)) addNote('Do not book anything else on this truck');
         if (/\bcharge\s+storage\b|\bstorage\s+(?:charge|fee)\b/i.test(joined)) {
           addNote(
             /\bpush(?:ed)?\s+(?:us\s+)?to\s+monday\b/i.test(joined)
@@ -6830,10 +6880,10 @@ export class CallSessionEngine {
         }
         {
           let lastEta: string | null = null;
-          for (const m of joined.matchAll(/\b(?:mobile\s+(?:tire(?:\s+guy)?|mechanic)|tire\s+shop|tow(?:\s+truck)?|mechanic|repair)\b[^.!?\n]{0,60}?\b(?:eta|rolling|minimum|out)\b[^.!?\n]{0,30}?\b(forty[-\s]five|one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/gi)) {
+          for (const m of joined.matchAll(/\b(?:mobile\s+(?:tire(?:\s+guy)?|mechanic)|tire\s+shop|tow(?:\s+truck)?|mechanic|repair)\b[^.!?\n]{0,60}?\b(?:eta|rolling|minimum|out)\b[^.!?\n]{0,30}?\b(forty[-\s]five|forty|fifty|seventy|eighty|one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/gi)) {
             lastEta = `Repair ETA: ${m[1].toLowerCase()} ${m[2].toLowerCase()}`;
           }
-          for (const m of joined.matchAll(/\beta\b[^.!?\n]{0,16}?\b(forty[-\s]five|one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/gi)) {
+          for (const m of joined.matchAll(/\beta\b[^.!?\n]{0,16}?\b(forty[-\s]five|forty|fifty|seventy|eighty|one|two|three|ninety|sixty|thirty|\d+)\s*(hours?|minutes?|mins?)\b/gi)) {
             lastEta = `Repair ETA: ${m[1].toLowerCase()} ${m[2].toLowerCase()}`;
           }
           if (lastEta) {

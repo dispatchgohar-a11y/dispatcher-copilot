@@ -290,6 +290,8 @@ export function createCallReport(params: {
         : outcome === 'CALLBACK'
         ? facts.carrier_send_info_requested || facts.callback_requested_text
           ? `Send Gohar Dispatch $250/wk info & agreement via email and follow up (${facts.callback_requested_text || 'tomorrow'})`
+          : facts.carrier_fee_discussed
+          ? 'Send Gohar Dispatch $250/wk info & agreement via email and follow up tomorrow'
           : 'Follow up with carrier tomorrow (Day 1 outreach)'
         : outcome === 'NO_ANSWER'
         ? 'Try calling carrier again in 7-9 AM or 4-7 PM carrier local window'

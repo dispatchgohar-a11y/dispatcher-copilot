@@ -98,7 +98,7 @@ export interface FluxThresholds {
 
 const DG_CONNECT_TIMEOUT_MS = 6000;
 const DG_HALF_OPEN_MS = 12000;
-const STALE_AUDIO_MS = 3000;
+const STALE_AUDIO_MS = 45000; // keep speech through a reconnect; losing carrier/broker turns is worse than late transcription
 
 export class DeepgramStreamClient {
   private ws: WebSocket | null = null;
@@ -297,7 +297,7 @@ export class DeepgramStreamClient {
           clearInterval(this.countdownTimer);
           this.countdownTimer = null;
         }
-        // Flush only fresh buffered audio; drop anything older than 3s.
+        // Flush only fresh buffered audio; drop anything older than 45s.
         // WebM on a REconnect: buffered chunks are headerless continuation
         // of the dead stream — a new DG stream cannot decode them. Drop
         // them; the PWA restarts its recorder for a fresh EBML header.
@@ -638,7 +638,7 @@ export class DeepgramStreamClient {
     // Calm stepped backoff up to 5s — never gives up permanently so calls auto-recover without restart!
     const delayMs =
       this.reconnectAttempts === 1
-        ? 900
+        ? 250
         : this.reconnectAttempts === 2
         ? 2000
         : this.reconnectAttempts === 3
@@ -695,12 +695,12 @@ export class DeepgramStreamClient {
     }
     const now = Date.now();
     this.pendingAudio.push({ chunk, at: now });
-    // Drop stale audio (>3s) instead of transcribing old speech as new.
+    // Drop stale audio (>45s) instead of transcribing old speech as new.
     while (this.pendingAudio.length > 0 && now - this.pendingAudio[0].at > STALE_AUDIO_MS) {
       this.pendingAudio.shift();
     }
-    if (this.pendingAudio.length > 150) {
-      this.pendingAudio.splice(0, this.pendingAudio.length - 150);
+    if (this.pendingAudio.length > 600) {
+      this.pendingAudio.splice(0, this.pendingAudio.length - 600);
     }
   }
 

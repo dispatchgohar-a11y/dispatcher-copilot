@@ -2442,6 +2442,42 @@ for (const [n,text,kind,ctx] of [
 ]) check('dc-guard-'+n,'banned',detectHardBan(text,ctx)===kind,String(detectHardBan(text,ctx)));
 
 
+// Tests 38-41 regression (2026-12-21)
+await run('t38-broker-coverage','BROKER',[
+ "This is Dana Whitfield with Whitfield Fresh Freight. Reefer Amarillo, Texas to Phoenix, Arizona, pickup today four PM mountain, delivery Thursday seven AM mountain, six hundred forty miles, paying sixteen hundred all in.",
+ "Correction. Pickup is Canyon, Texas, and delivery is Mesa, Arizona, not Phoenix. Miles are six hundred. Money stays sixteen hundred.",
+ "The load is forty two thousand pounds of bagged salad, set at thirty four degrees continuous.",
+ "Eighteen fifty, but I need your MC number, reefer breakdown coverage, and cargo insurance before I can hold it.",
+ "Twenty two hundred all in. Canyon to Mesa. Detention seventy five an hour after one hour free. Lumper one twenty five with receipt, TONU one seventy five. If the paperwork is clean, we are booked at twenty two hundred."],r=>{
+  eq('t38','mode',r.call_mode,'BROKER'); eq('t38','origin',r.origin,'Canyon, TX'); eq('t38','dest',r.destination,'Mesa, AZ');
+  eq('t38','agreed',r.rate_agreed,2200); has('t38','weight',JSON.stringify(r.detention_lumper_tonu_notes),'42,000');
+  has('t38','temp',JSON.stringify(r.detention_lumper_tonu_notes),'Temp: 34'); has('t38','det',JSON.stringify(r.detention_lumper_tonu_notes),'$75/hr after 1 hr');
+});
+await run('t39-split-lumper','BROKER',[
+ "Dry van Cincinnati, Ohio to Nashville, Tennessee, pickup tomorrow eight AM eastern, two hundred seventy five miles, paying seven hundred",
+ "fifty all in.",
+ "Correction, pickup Hebron, Kentucky, delivery Franklin, Tennessee, miles three hundred five, same money seven fifty.",
+ "Nine fifty all in. Detention forty an hour after two hours free. Lumper, ninety at delivery, receipt required.",
+ "If the paperwork is clean, we are booked at eleven hundred."],r=>{
+  eq('t39','initial',r.rate_offered_initial,750); has('t39','lumper90',JSON.stringify(r.detention_lumper_tonu_notes),'Lumper: $90');
+});
+await run('t40-air-brakes','PROBLEM',[
+ "This is Priya Nyer with Nyer Lane Transport. My flatbed driver just lost air pressure and the trailer brakes locked, load number n l t six three zero eight, stopped on i seventy in Indiana, mile marker eighty four. Steel pipe, tarped, and chained. Delivery tomorrow seven AM eastern in Indianapolis. Nobody is hurt, truck cannot move safely.",
+ "Receiver will push us to Friday and charge storage and a crane reschedule fee. One chain is loose, tarp strap is cut, air is leaking under the trailer. State trooper pulled up, nobody hit anything.",
+ "Mobile mechanic is rolling. ETA, forty minutes. Updating every thirty minutes. Do not book anything else on this truck."],r=>{
+  eq('t40','type',r.problem_report?.problem_type,'BREAKDOWN'); eq('t40','load',r.problem_report?.load_number,'NLT-6308');
+  const n=JSON.stringify(r.detention_lumper_tonu_notes);
+  has('t40','crane',n,'Crane'); has('t40','pipe',n,'steel pipe'); has('t40','eta',n,'forty minutes'); has('t40','chain',n,'chain loose');
+});
+await run('t41-carrier-next','CARRIER_SALES',[
+ "This is Rosa Jimenez, Jimenez Family Freight out of El Paso, Texas. Four trucks, two dry vans, one reefer, one hotshot.",
+ "Dry van needs two eighty five a mile, reefer three forty, no deadhead over fifty five miles.",
+ "What do you charge? Can you guarantee loaded every day? Where are you calling from?"],r=>{
+  has('t41','next',r.carrier_report?.next_step,'Send Gohar Dispatch');
+  check('t41','no dup generic min',!(r.carrier_report?.preferences||[]).includes('Minimum $2.85/mi'),JSON.stringify(r.carrier_report?.preferences));
+});
+
+
 console.log(`\n==== CHECKS ${checks} FAILURES ${failures.length}`);
 for (const f of failures) console.log('FAIL', f);
 process.exit(failures.length?1:0);

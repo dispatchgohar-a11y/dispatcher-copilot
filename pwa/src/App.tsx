@@ -328,11 +328,11 @@ export function App() {
         captureRef.current?.restartWebmRecorder();
       }
       const now = Date.now();
-      pendingChunksRef.current = pendingChunksRef.current.filter((e) => now - e.at <= 3000);
+      pendingChunksRef.current = pendingChunksRef.current.filter((e) => now - e.at <= 45000);
       while (pendingChunksRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
         if (shouldDropAudioChunk(ws.bufferedAmount)) break;
         const entry = pendingChunksRef.current.shift()!;
-        if (Date.now() - entry.at > 3000) continue;
+        if (Date.now() - entry.at > 45000) continue;
         ws.send(entry.chunk);
       }
       // Client ping + half-open watchdog: server answers {type:'pong'};
@@ -577,18 +577,15 @@ export function App() {
     const mgr = new AudioCaptureManager({
       onAudioChunk: (chunk) => {
         if (gen !== callGenRef.current || endingRef.current) return;
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          // Backpressure guard: a stalled socket must not queue stale
-          // audio without bound; dropped chunks are already too old.
-          if (!shouldDropAudioChunk(wsRef.current.bufferedAmount)) {
-            wsRef.current.send(chunk);
-          }
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && !shouldDropAudioChunk(wsRef.current.bufferedAmount)) {
+          wsRef.current.send(chunk);
         } else if (callActiveRef.current) {
+          // Buffer (45s) instead of dropping speech on backpressure/reconnect.
           const now = Date.now();
           pendingChunksRef.current.push({ chunk, at: now });
-          pendingChunksRef.current = pendingChunksRef.current.filter((e) => now - e.at <= 3000);
-          if (pendingChunksRef.current.length > 150) {
-            pendingChunksRef.current.splice(0, pendingChunksRef.current.length - 150);
+          pendingChunksRef.current = pendingChunksRef.current.filter((e) => now - e.at <= 45000);
+          if (pendingChunksRef.current.length > 600) {
+            pendingChunksRef.current.splice(0, pendingChunksRef.current.length - 600);
           }
         }
       },

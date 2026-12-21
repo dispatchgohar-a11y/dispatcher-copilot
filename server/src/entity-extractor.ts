@@ -106,6 +106,7 @@ export interface ExtractedEntities {
   equipment?: EquipmentKey;
   equipment_list?: Array<{ equipment: string; count?: number }>;
   total_rate?: number;
+  split_rate_completed?: boolean;
   /** Broker quoted a RANGE ("$700 to $800", "between seven hundred and
    *  eight hundred"), not a firm rate. total_rate keeps the low end as
    *  the working figure; the SAY must ask for the exact firm number. */
@@ -438,7 +439,7 @@ export function extractSpokenNumberNear(
   const matches = [...text.matchAll(re)];
   for (let i = matches.length - 1; i >= 0; i--) {
     const candidate = matches[i][1];
-    if (/(hundred|thousand|grand|twenty|thirty|forty|fifty|sixty|seventy|eighty|nineteen|eighteen|seventeen|sixteen|fifteen|fourteen|thirteen|twelve|eleven|ten)/i.test(candidate)) {
+    if (/(hundred|thousand|grand|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|nineteen|eighteen|seventeen|sixteen|fifteen|fourteen|thirteen|twelve|eleven|ten)/i.test(candidate)) {
       const idx = matches[i].index ?? 0;
       const beforeText = text.slice(Math.max(0, idx - 40), idx);
       if (/\b(?:lumper|lumber|detention|attention|tonu|layover)\s*(?:is|of|at|fee)?\s*$/i.test(beforeText)) continue;
@@ -1529,12 +1530,17 @@ export function extractStructuredAccessorialNotes(rawText: string): string[] {
       }
       // Only record terms actually spoken: never invent a Standard rate
       // or a default free-time window on a bare mention.
-      if (rate && isFlat) {
-        best = `Detention: $${rate} flat total${afterStr}${capAmt && capAmt !== rate ? `, capped at $${capAmt} total` : ''}`;
-      } else if (rate) {
-        best = `Detention: $${rate}/hr${afterStr}${capAmt ? `, capped at $${capAmt} total` : ''}`;
-      } else if (afterStr) best = `Detention:${afterStr}${capAmt ? `, capped at $${capAmt} total` : ''}`;
-      else if (capAmt) best = `Detention: capped at $${capAmt} total`;
+      const candidate = rate && isFlat
+        ? `Detention: $${rate} flat total${afterStr}${capAmt && capAmt !== rate ? `, capped at $${capAmt} total` : ''}`
+        : rate
+        ? `Detention: $${rate}/hr${afterStr}${capAmt ? `, capped at $${capAmt} total` : ''}`
+        : afterStr ? `Detention:${afterStr}${capAmt ? `, capped at $${capAmt} total` : ''}`
+        : capAmt ? `Detention: capped at $${capAmt} total` : null;
+      // A later shorthand repeat ("detention seventy five after one")
+      // must not erase fuller terms spoken earlier ("after one hour free").
+      if (candidate && !(best && best.includes('after') && !candidate.includes('after') && best.split('/')[0] === candidate.split('/')[0])) {
+        best = candidate;
+      }
     }
     if (best) notes.push(best);
   }
@@ -2795,9 +2801,10 @@ export class EntityExtractor {
       const notes: string[] = [];
       const tempWord: Record<string, number> = { ...ONES, ...TENS };
       const tempM = text.match(
-        /\b(?:temp(?:erature)?|set\s*point|keep\s+(?:it\s+)?at|run\s+(?:it\s+)?at)\b[^.!?\n]{0,24}?\b(minus|negative)?\s*(\d{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:\s+(one|two|three|four|five|six|seven|eight|nine))?\s*(?:degrees?)?\b\s*(continuous|cycle(?:\s*sentry)?)?/i
+        /\b(?:temp(?:erature)?|set\s*point|set\s+(?:it\s+)?at|keep\s+(?:it\s+)?at|run\s+(?:it\s+)?at)\b[^.!?\n]{0,24}?\b(minus|negative)?\s*(\d{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:\s+(one|two|three|four|five|six|seven|eight|nine))?\s*(?:degrees?)?\b\s*(continuous|cycle(?:\s*sentry)?)?/i
       );
-      if (tempM) {
+      const tempTail = tempM ? text.slice((tempM.index ?? 0) + tempM[0].length, (tempM.index ?? 0) + tempM[0].length + 16) : '';
+      if (tempM && !/^\s*(?:hours?|minutes?|mins?)\b/i.test(tempTail) && !/\bchecks?\s+every\b/i.test(tempM[0])) {
         let v = /^\d+$/.test(tempM[2]) ? Number(tempM[2]) : tempWord[tempM[2].toLowerCase()] ?? NaN;
         if (tempM[3] && TENS[tempM[2].toLowerCase()]) v += ONES[tempM[3].toLowerCase()] || 0;
         if (Number.isFinite(v) && v <= 120) {
@@ -3838,7 +3845,7 @@ export class EntityExtractor {
       // Do not flip a Carrier Sales or Broker discovery call into PROBLEM mode for a hypothetical question
     } else if (reeferSpoilage || /\b(reefer\s+alarm|alarm\s+code|error\s+code|defrost\s+issue|temp(?:erature)?\s+fluctuat)\b/i.test(text)) {
       out.problem_kind = 'REEFER_ALARM';
-    } else if (/\b(broke\s+down|breakdown|blown\s+tire|blew\s+(?:a\s+|the\s+|out\s+)?(?:steer\s+|drive\s+|trailer\s+)?tire|tire\s+blowout|blowout|steer\s+tire|flat\s+tire|engine\s+(?:light|problem|trouble|died|dead|quit|stalled)|won'?t\s+start|will\s+not\s+start|doesn'?t\s+start|no\s+start|derate\w*|bent\s+(?:a\s+)?rim|hit\s+a\s+curb|alternator|radiator|air\s+leak|stuck\s+on\s+shoulder|waiting\s+on\s+roadside)\b/i.test(text)) {
+    } else if (/\b(broke\s+down|(?:truck|trailer|driver|mechanical|reefer)\s+breakdown|breakdown\s+(?:near|on|at|in)\b|(?<!\b(?:rate|fee|cost|pay|accessorial|detention|lumper|tonu)\s)breakdown(?!\s+(?:coverage|of\b))|blown\s+tire|blew\s+(?:a\s+|the\s+|out\s+)?(?:steer\s+|drive\s+|trailer\s+)?tire|tire\s+blowout|blowout|steer\s+tire|flat\s+tire|engine\s+(?:light|problem|trouble|died|dead|quit|stalled)|won'?t\s+start|will\s+not\s+start|doesn'?t\s+start|no\s+start|derate\w*|bent\s+(?:a\s+)?rim|hit\s+a\s+curb|alternator|radiator|air\s+leak\w*|lost\s+air\s+pressure|air\s+pressure\s+(?:is\s+)?(?:low|lost|dropping|gone)|brakes?\s+(?:are\s+|is\s+)?locked|locked\s+(?:up\s+)?brakes?|cannot\s+(?:not\s+)?move\s+safely|can'?t\s+move\s+safely|truck\s+cannot\s+move|stuck\s+on\s+shoulder|waiting\s+on\s+roadside)\b/i.test(text) && !/\bbreakdown\s+coverage\b/i.test(text)) {
       out.problem_kind = 'BREAKDOWN';
     } else if (!/\b(?:not|never|isn'?t)\s+out\s+of\s+hours\b/i.test(text) && /\b(out\s+of\s+hours|\bhos\b|11[- ]?hour|14[- ]?hour|clock\s+(?:ran\s+out|expired|is\s+up)|no\s+hours\s+left|eld\s+(?:clock|violation)|(?:only\s+)?(?:\d+|one|two|three|four|five|six|forty|thirty|twenty|fifteen|ten)\s*(?:min(?:ute)?s?|hours?)\s+(?:left\s+)?on\s+(?:his|her|the)\s+(?:hos\s+)?clock)\b/i.test(text)) {
       out.problem_kind = 'HOS_LIMIT';
@@ -3955,7 +3962,7 @@ export class EntityExtractor {
       }
       // Spoken number only: "load number forty two hundred".
       for (const m of text.matchAll(
-        /\b(?:load|pro|ref(?:erence)?|order|bol)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){1,5})\b/gi
+        /\b(?:load|pro|ref(?:erence)?|order|bol)\s+(?:number\s+|#\s*)?(?:is\s+|was\s+)?(not\s+)?((?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){1,5})\b(?!\s*(?:pounds?|lbs?|miles?|mi|dollars?|degrees?|hundred|thousand)\b)/gi
       )) {
         const parsed = parseSpokenEnglishNumber(m[2]);
         if (parsed && parsed >= 100 && parsed <= 99999999) {
